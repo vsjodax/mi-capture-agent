@@ -435,6 +435,69 @@ async function rodarCenarios() {
     else falhar(`pedido com cupom com valores errados em: ${conf.join(', ')} -> ${JSON.stringify({ payment: b?.payment, address: b?.address, motoboy: b?.motoboy, statusHistory: b?.statusHistory })}`);
   }
 
+  // ---- VALORES INFORMADOS SEPARADAMENTE PELO MI (frete, taxa de serviço, descontos) ----
+  // Valores numéricos de pedidos reais (set-out/2026, só números, sem dado
+  // de cliente): em todos, subtotal + frete + taxa de serviço - desconto = total.
+  const CASOS_VALORES = [
+    { nome: 'site com frete e desconto', channel: 'platform', subtotal: 94.9, freightPrice: 11.9, serviceFee: 0, discount: 14.24, total: 92.56 },
+    { nome: 'site com frete grátis informado', channel: 'platform', subtotal: 48.3, freightPrice: 0, serviceFee: 0, discount: 0, total: 48.3 },
+    { nome: 'iFood com frete, taxa de serviço e desconto', channel: 'ifood', subtotal: 132.4, freightPrice: 9.99, serviceFee: 2.49, discount: 14, total: 130.88 },
+    { nome: 'iFood sem frete, com taxa de serviço', channel: 'ifood', subtotal: 57.4, freightPrice: 0, serviceFee: 0.99, discount: 20.09, total: 38.3 },
+    // 99Food: nenhum valor real separado disponível ainda (o canal começou
+    // depois de 19/10, quando o frete já não era enviado) -- caso sintético
+    // só para provar que o canal passa pelo mesmo caminho.
+    { nome: '99Food (sintético) com frete e desconto', channel: 'ninetyninefood', subtotal: 60, freightPrice: 5.99, serviceFee: 0, discount: 25, total: 40.99 },
+  ];
+  for (const caso of CASOS_VALORES) {
+    const { mensagensPostadas, dispararDetalhe } = criarSandbox();
+    await dispararDetalhe(pedidoDetalheBase({
+      channel: caso.channel, subtotal: caso.subtotal, total: caso.total,
+      freightPrice: caso.freightPrice, serviceFee: caso.serviceFee, discount: caso.discount,
+    }));
+    const t = mensagensPostadas[0]?.payload?.total;
+    const esperado = { subTotal: caso.subtotal, orderAmount: caso.total, freightPrice: caso.freightPrice, serviceFee: caso.serviceFee, discount: caso.discount };
+    const fecha = t && Math.abs(t.subTotal + t.freightPrice + t.serviceFee - t.discount - t.orderAmount) < 0.005;
+    if (JSON.stringify(t) === JSON.stringify(esperado) && fecha) {
+      ok(`${caso.nome}: frete/taxa de serviço/desconto enviados e total original preservado (${caso.total}).`);
+    } else {
+      falhar(`${caso.nome}: total=${JSON.stringify(t)} esperado=${JSON.stringify(esperado)} fecha=${fecha}`);
+    }
+  }
+
+  {
+    // Captura sem os campos (ex.: LISTA do MI): continuam AUSENTES, nunca 0.
+    const { mensagensPostadas, dispararDetalhe } = criarSandbox();
+    await dispararDetalhe(pedidoDetalheBase());
+    const t = mensagensPostadas[0]?.payload?.total;
+    const chaves = t ? Object.keys(t).sort() : [];
+    if (JSON.stringify(chaves) === JSON.stringify(['orderAmount', 'subTotal'])) {
+      ok('sem frete/taxa/desconto no pedido do MI: o payload não inventa zero (só subTotal e orderAmount).');
+    } else {
+      falhar(`campos ausentes viraram valor: ${JSON.stringify(t)}`);
+    }
+  }
+
+  {
+    // Valor não numérico (null/texto) nunca vira número; detalhe de descontos
+    // e outras taxas vai separado, só para conferência.
+    const { mensagensPostadas, dispararDetalhe } = criarSandbox();
+    await dispararDetalhe(pedidoDetalheBase({
+      freightPrice: null, serviceFee: '0.99', discount: 5,
+      couponDiscount: 3, sponsorDiscount: 2, marketplaceDiscount: null, tip: 0, minOrderFee: 1.5,
+    }));
+    const t = mensagensPostadas[0]?.payload?.total;
+    const esperado = {
+      subTotal: 50, orderAmount: 50, discount: 5,
+      descontosDetalhe: { couponDiscount: 3, sponsorDiscount: 2 },
+      outrasTaxas: { tip: 0, minOrderFee: 1.5 },
+    };
+    if (JSON.stringify(t) === JSON.stringify(esperado)) {
+      ok('null/texto não viram número; detalhe de descontos e outras taxas enviado só para conferência.');
+    } else {
+      falhar(`normalização de valores: obtido=${JSON.stringify(t)} esperado=${JSON.stringify(esperado)}`);
+    }
+  }
+
   if (!falhou) {
     console.log('\n=== TODOS OS CENÁRIOS CONFIRMADOS (deliveryMethod/tableName aditivos, zero regressão) ===');
   } else {

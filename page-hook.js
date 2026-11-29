@@ -157,6 +157,54 @@
     return codigo ? codigo : null;
   }
 
+  // Valores que o MI informa SEPARADAMENTE no pedido (frete, taxa de serviço,
+  // descontos). Até 18/10/2026 uma instalação na loja enviava
+  // freightPrice/serviceFee/discount, mas nenhuma versão deste repositório
+  // enviava -- desde a atualização de 19-20/10 o VERYS passou a gravar
+  // taxa_entrega = 0 em todo pedido. Conferido em 2.856 pedidos reais
+  // (set/2026 a 18/10): total = subtotal + freightPrice + serviceFee -
+  // discount em 100% deles. `total`/`subtotal` continuam exatamente como
+  // antes (o total original do pedido nunca muda aqui).
+  //
+  // Só envia valor que vier como NÚMERO finito: campo ausente (ex.: captura
+  // pela LISTA, que não traz esses campos) continua AUSENTE no payload --
+  // nunca vira 0. Zero só quando o próprio MI informa zero (frete grátis).
+  const CAMPOS_DESCONTO_DETALHE = [
+    'couponDiscount', 'externalDiscount', 'manualDiscount', 'marketplaceDiscount', 'nextOrderDiscount',
+    'paymentDiscount', 'paymentMethodDiscount', 'promotionDiscount', 'sponsorDiscount', 'cashback',
+  ];
+  const CAMPOS_OUTRAS_TAXAS = ['tip', 'minOrderFee', 'couvert', 'donation'];
+
+  function numeroInformado(valor) {
+    return typeof valor === 'number' && Number.isFinite(valor) ? valor : undefined;
+  }
+
+  function camposNumericos(order, campos) {
+    const resultado = {};
+    campos.forEach((campo) => {
+      const valor = numeroInformado(order[campo]);
+      if (valor !== undefined) resultado[campo] = valor;
+    });
+    return Object.keys(resultado).length > 0 ? resultado : undefined;
+  }
+
+  function normalizarTotal(order) {
+    const total = { subTotal: order.subtotal, orderAmount: order.total };
+    const frete = numeroInformado(order.freightPrice);
+    if (frete !== undefined) total.freightPrice = frete;
+    const taxaServico = numeroInformado(order.serviceFee);
+    if (taxaServico !== undefined) total.serviceFee = taxaServico;
+    const desconto = numeroInformado(order.discount);
+    if (desconto !== undefined) total.discount = desconto;
+    // Detalhe dos descontos e outras taxas: só para conferência (fica no
+    // payload_bruto do VERYS) -- nenhum destes entra no total aqui.
+    const descontosDetalhe = camposNumericos(order, CAMPOS_DESCONTO_DETALHE);
+    if (descontosDetalhe) total.descontosDetalhe = descontosDetalhe;
+    const outrasTaxas = camposNumericos(order, CAMPOS_OUTRAS_TAXAS);
+    if (outrasTaxas) total.outrasTaxas = outrasTaxas;
+    return total;
+  }
+
   // DIAGNÓSTICO TEMPORÁRIO — mantido como rede de segurança enquanto
   // normalizarMotoboy() é confirmado contra mais pedidos reais (captura
   // passa pelo ingest-mi-order sem mudança nenhuma, já que ele grava
@@ -233,7 +281,7 @@
         phone: { number: order.mobilePhone ?? '' },
       },
       items: order.items ?? [],
-      total: { subTotal: order.subtotal, orderAmount: order.total },
+      total: normalizarTotal(order),
       payment: normalizarPagamento(order),
       address: normalizarEndereco(order),
       motoboy: normalizarMotoboy(order),
