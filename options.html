@@ -17,15 +17,17 @@
 </head>
 <body>
   <h1>VERYS Connect — Capture Agent (Menu Integrado)</h1>
-  <p><small>Configure uma única vez por computador. O token vem da tela de Configurações → Integrações do VERYS ERP. A extensão já observa automaticamente qualquer painel em menuintegrado.com.br — não precisa informar a URL.</small></p>
+  <p><small>Configure uma única vez por computador. A chave é criada em Configurações → Integrações do VERYS ERP e aparece lá uma única vez. A extensão já observa automaticamente qualquer painel em menuintegrado.com.br — não precisa informar a URL.</small></p>
 
   <label for="ingestUrl">Endpoint de ingestão (VERYS Connect)</label>
   <input id="ingestUrl" type="text" placeholder="https://flpbrylskyqaduwodkpf.supabase.co/functions/v1/ingest-mi-order" />
 
-  <label for="token">Token da loja</label>
-  <input id="token" type="password" placeholder="token gerado em Configurações → Integrações" />
+  <label for="token">Chave da loja</label>
+  <input id="token" type="password" autocomplete="off" placeholder="cole a chave" />
+  <small id="emUso"></small>
 
-  <button id="salvar">Salvar</button>
+  <button id="salvar">Testar e salvar</button>
+  <button id="voltar" hidden>Voltar para a chave anterior</button>
   <div id="status"></div>
 
   <script src="options.js"></script>

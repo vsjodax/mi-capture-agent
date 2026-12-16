@@ -38,7 +38,8 @@ interna de empresa:
    direito no ícone → Opções).
 6. Preencha:
    - **Endpoint de ingestão**: `https://flpbrylskyqaduwodkpf.supabase.co/functions/v1/ingest-mi-order`
-   - **Token da loja**: gerado em Configurações → Integrações do VERYS ERP.
+   - **Chave da loja**: criada em Configurações → Integrações do VERYS ERP (aparece lá uma única vez).
+   - **Testar e salvar**: a chave só é salva se o VERYS a aceitar.
 7. Clique em "Salvar".
 8. Recarregue a aba do Menu Integrado.
 
@@ -52,6 +53,16 @@ modo desenvolvedor, exigindo reconfiguração manual toda vez — trocado por
 uma declaração estática no manifest (mais simples e confiável), já que o
 domínio do Menu Integrado nunca varia de fato entre instalações, só o
 caminho da franquia.
+
+## Trocando a chave sem parar a captura (v1.9.0+)
+
+1. No VERYS, crie a chave nova. A atual continua valendo.
+2. Em **um** computador: Opções → cole a chave nova → **Testar e salvar**. Se o VERYS recusar, nada muda.
+3. Confira no popup o sinal e um pedido completo. Depois repita nos outros computadores.
+4. No VERYS, revogue a antiga: ele só permite quando a nova já está em uso e a antiga está parada há 30 minutos.
+
+Para desfazer: Opções → **Voltar para a chave anterior** (guardada por 7 dias). Se o VERYS passar a recusar a chave nova,
+a extensão volta sozinha para a anterior. A chave salva não aparece na tela, no popup nem nos logs.
 
 ## Atualizando uma instalação existente (preserva endpoint e token salvos)
 

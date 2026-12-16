@@ -3,7 +3,7 @@
 // própria aba já fez (via content-script.js/page-hook.js).
 
 const STORAGE_KEYS = {
-  config: 'verys_mi_config', // { miUrlPattern, ingestUrl, token }
+  config: 'verys_mi_config', // { ingestUrl, token, salvoEm, anterior?: { ingestUrl, token } } — ver salvarConfig
   stats: 'verys_mi_stats', // { pedidosHoje, enviados, falhas, ultimoEnvioEm, diaReferencia }
   // CORREÇÃO v1.6.7 (2026-10-19): enviarParaIngest só checava
   // resposta.ok (Response.ok do fetch — true pra QUALQUER status
@@ -50,6 +50,77 @@ async function lerChave(chave, padrao) {
 async function getConfig() {
   const { [STORAGE_KEYS.config]: config } = await chrome.storage.local.get(STORAGE_KEYS.config);
   return config || null;
+}
+
+// ---------------------------------------------------------------------------
+// v1.9.0 — Troca de chave sem parar a captura
+// ---------------------------------------------------------------------------
+// A chave nova só é gravada depois de o VERYS aceitá-la (sinal real enviado com
+// ela). A anterior fica guardada por 7 dias: dá para voltar em um clique e, se o
+// VERYS passar a recusar a nova (401), a extensão volta sozinha para a anterior
+// em vez de acumular pedidos. A chave nunca aparece em log, popup ou na tela de
+// opções depois de salva, e o armazenamento fica fechado para scripts de página.
+const GUARDA_ANTERIOR_MS = 7 * 24 * 60 * 60 * 1000;
+const PADRAO_ENDPOINT = /^https:\/\/[a-z0-9]{20}\.supabase\.co\/functions\/v1\/ingest-mi-order$/;
+
+chrome.storage.local.setAccessLevel?.({ accessLevel: 'TRUSTED_CONTEXTS' })?.catch?.(() => {});
+
+const finalDaChave = (token) => (token ? String(token).slice(-4) : null);
+
+async function resumoConfig() {
+  const config = await getConfig();
+  return { ingestUrl: config?.ingestUrl ?? '', final: finalDaChave(config?.token), finalAnterior: finalDaChave(config?.anterior?.token) };
+}
+
+async function testarESalvarConfig({ ingestUrl, token }) {
+  const atual = await getConfig();
+  const url = String(ingestUrl ?? '').trim();
+  // Em branco = manter a chave em uso, mas só no mesmo endereço: nunca manda a chave salva para outro projeto.
+  const chave = String(token ?? '').trim() || (url === atual?.ingestUrl ? atual.token : '') || '';
+  if (!PADRAO_ENDPOINT.test(url)) return { ok: false, motivo: 'endereco_invalido' };
+  if (chave.length < 16) return { ok: false, motivo: 'chave_ausente' };
+  const resultado = await tentarEnviar(await montarSinal(Date.now()), { ingestUrl: url, token: chave });
+  if (!resultado.enviado) return { ok: false, motivo: resultado.motivo };
+  await emSerie(async () => {
+    const config = { ingestUrl: url, token: chave, salvoEm: new Date().toISOString() };
+    if (atual?.token && atual.token !== chave) config.anterior = { ingestUrl: atual.ingestUrl, token: atual.token };
+    else if (atual?.anterior) config.anterior = atual.anterior;
+    await chrome.storage.local.set({ [STORAGE_KEYS.config]: config });
+  });
+  // Pedidos que ficaram na fila (ex.: chave antiga já recusada) saem agora.
+  reprocessarPendentes().catch(() => {});
+  return { ok: true, ...(await resumoConfig()) };
+}
+
+// Troca a chave em uso pela anterior (e vice-versa). Só age se a chave recusada
+// ainda for a que está em uso: dois envios simultâneos não desfazem um ao outro.
+async function voltarParaAnterior(tokenRecusado) {
+  return emSerie(async () => {
+    const config = await getConfig();
+    if (!config?.anterior?.token || (tokenRecusado && config.token !== tokenRecusado)) return null;
+    const nova = { ...config.anterior, salvoEm: new Date().toISOString(), anterior: { ingestUrl: config.ingestUrl, token: config.token } };
+    await chrome.storage.local.set({ [STORAGE_KEYS.config]: nova });
+    return nova;
+  });
+}
+
+async function descartarAnteriorVencida() {
+  await emSerie(async () => {
+    const config = await getConfig();
+    if (!config?.anterior || !(Date.now() - Date.parse(config.salvoEm) > GUARDA_ANTERIOR_MS)) return;
+    const { anterior: _descartada, ...resto } = config;
+    await chrome.storage.local.set({ [STORAGE_KEYS.config]: resto });
+  });
+}
+
+// Envio com a configuração salva. 401 = chave recusada: tenta a anterior uma vez
+// e só passa a usá-la se ela for aceita.
+async function enviarComConfigSalva(payload, config) {
+  const resultado = await tentarEnviar(payload, config);
+  if (resultado.enviado || resultado.motivo !== 'http_401' || !config.anterior?.token) return resultado;
+  const comAnterior = await tentarEnviar(payload, config.anterior);
+  if (comAnterior.enviado) await voltarParaAnterior(config.token);
+  return comAnterior.enviado ? comAnterior : resultado;
 }
 
 async function getStats() {
@@ -163,7 +234,7 @@ async function enviarParaIngest(payload) {
     return;
   }
 
-  const resultado = await tentarEnviar(payload, config);
+  const resultado = await enviarComConfigSalva(payload, config);
   if (resultado.enviado) {
     const stats = await getStats();
     await atualizarStats({ pedidosHoje: stats.pedidosHoje + 1, enviados: stats.enviados + 1, ultimoEnvioEm: new Date().toISOString() });
@@ -360,7 +431,8 @@ async function enviarSinal() {
   // usa para calcular a espera de quem assume. Independe do relógio local.
   const enviadoEm = Date.now();
   const sinal = await montarSinal(enviadoEm);
-  const resultado = await tentarEnviar(sinal, config);
+  const resultado = await enviarComConfigSalva(sinal, config);
+  if (resultado.enviado) await descartarAnteriorVencida();
   const situacao = resultado.enviado && resultado.corpo && typeof resultado.corpo.situacao === 'object' ? resultado.corpo.situacao : null;
   if (resultado.enviado && Array.isArray(resultado.corpo?.paraConferir)) {
     await registrarParaConferir(resultado.corpo.paraConferir);
@@ -813,6 +885,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message?.type === 'detalhe_resultado') {
     registrarResultadoConsulta(message).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+
+  // Configuração: só a página de opções da própria extensão (nunca uma aba do painel).
+  if (['obter_config', 'testar_salvar_config', 'voltar_chave'].includes(message?.type)) {
+    if (!String(sender?.url ?? '').startsWith(chrome.runtime.getURL(''))) return false;
+    const acao = message.type === 'obter_config' ? resumoConfig()
+      : message.type === 'testar_salvar_config' ? testarESalvarConfig(message)
+      : voltarParaAnterior(null).then(async (c) => ({ ok: Boolean(c), ...(await resumoConfig()) }));
+    acao.then(sendResponse, () => sendResponse({ ok: false, motivo: 'falha_interna' }));
     return true;
   }
 
