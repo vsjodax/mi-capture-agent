@@ -57,8 +57,11 @@ function criarPageHook() {
   FakeWS.prototype.addEventListener = function (t, fn) { if (t === 'message') this.ouvintes.push(fn); };
   window_.WebSocket = FakeWS;
   function XHR() {} XHR.prototype.open = function () {}; XHR.prototype.send = function () {}; XHR.prototype.addEventListener = function () {}; XHR.prototype.setRequestHeader = function () {};
+  // Relógio do painel fixo em 20/11/2026 20h05 (Brasília), logo depois dos pedidos de teste: a regra de
+  // datas das etapas (v1.8.2) depende de "agora" e o teste não pode mudar de resultado conforme o dia em que roda.
+  class RelogioPainel extends Date { constructor(...a) { super(...(a.length ? a : [Date.parse('2026-11-20T23:05:00.000Z')])); } static now() { return Date.parse('2026-11-20T23:05:00.000Z'); } }
   const sandbox = { window: window_, XMLHttpRequest: XHR, location: { href: 'https://painel.menuintegrado.com.br/pedidos', pathname: '/pedidos' },
-    setTimeout: (fn) => { timers.push(fn); return timers.length; }, console, JSON, Object, Array, String, RegExp, Date, Promise, Map, Set, URL, Number, encodeURIComponent };
+    setTimeout: (fn) => { timers.push(fn); return timers.length; }, console, JSON, Object, Array, String, RegExp, Date: RelogioPainel, Promise, Map, Set, URL, Number, encodeURIComponent };
   vm.createContext(sandbox); vm.runInContext(PAGE_HOOK, sandbox, { filename: 'page-hook.js' });
   return {
     postados, chamadas, respostas, sockets,
