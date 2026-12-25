@@ -483,6 +483,9 @@
     if (entregueEm && !historico.some((h) => h.status === 'Entregue')) {
       historico.push({ status: 'Entregue', timestamp: entregueEm.toISOString() });
     }
+    // Ordem das ETAPAS (v1.11.0): o MI não as lista em ordem, e o VERYS usa a
+    // última como situação atual do pedido.
+    historico.sort((a, b) => ROTULOS_HISTORICO.indexOf(a.status) - ROTULOS_HISTORICO.indexOf(b.status));
     return { historico, previsaoEntrega, ambiguos };
   }
 
@@ -578,7 +581,7 @@
     const codigo = typeof item.code === 'string' || typeof item.code === 'number' ? String(item.code).slice(0, 32) : null;
     const slug = typeof item.rootResource?.slug === 'string' ? item.rootResource.slug : (typeof item.restaurantSlug === 'string' ? item.restaurantSlug : null);
     const marca = slug ? slug.slice(0, 120) : null;
-    return { id: item.uuid, codigo, marca, assinatura, criadoEm: typeof item.createdAt === 'string' ? item.createdAt.slice(0, 40) : null };
+    return { id: item.uuid, codigo, marca, assinatura, origem: 'json', criadoEm: typeof item.createdAt === 'string' ? item.createdAt.slice(0, 40) : null };
   }
 
   function coletarResumos(v, prof, saida) {
@@ -660,7 +663,7 @@
       const dt = bruto.match(/\sdatetime\s*=\s*["'](\d{4}-\d{2}-\d{2}T[^"']{4,30})["']/i);
       const trecho = bruto.replace(/\sdatetime\s*=\s*["'][^"']*["']/gi, '').replace(/\d{1,2}:\d{2}(:\d{2})?/g, '');
       const anterior = itens.get(b.id);
-      itens.set(b.id, { id: b.id, codigo: null, marca: null, assinatura: hashTexto((anterior ? anterior.assinatura : '') + trecho), criadoEm: anterior?.criadoEm || (dt && !Number.isNaN(Date.parse(dt[1])) ? dt[1].slice(0, 40) : null), incerto: true });
+      itens.set(b.id, { id: b.id, codigo: null, marca: null, assinatura: hashTexto((anterior ? anterior.assinatura : '') + trecho), criadoEm: anterior?.criadoEm || (dt && !Number.isNaN(Date.parse(dt[1])) ? dt[1].slice(0, 40) : null), origem: 'html', incerto: true });
     });
     return [...itens.values()];
   }
@@ -759,6 +762,28 @@
     return ehDoMenuIntegrado(url) ? url : null;
   }
 
+  // Consulta sem resposta em 30 s é cancelada (v1.11.0): antes, uma resposta que
+  // nunca chegava parava todas as consultas até alguém recarregar a aba.
+  const CONSULTA_LIMITE_MS = 30 * 1000;
+  async function consultarMi(url, accept) {
+    const limite = typeof AbortController === 'function' ? new AbortController() : null;
+    const relogio = limite ? setTimeout(() => limite.abort(), CONSULTA_LIMITE_MS) : null;
+    try {
+      const resposta = await fetchOriginal.call(window, url, {
+        method: 'GET',
+        credentials: 'include',
+        headers: { Accept: accept, ...(cabecalhosDoPainel.get(new URL(url).origin) || {}) },
+        ...(limite ? { signal: limite.signal } : {}),
+      });
+      registrarRespostaPainel(url, resposta.status, resposta.redirected ? resposta.url : null);
+      const texto = await resposta.text();
+      registrarEstrutura(url, resposta.status, texto);
+      return { status: resposta.status, texto };
+    } finally {
+      if (relogio !== null) clearTimeout(relogio);
+    }
+  }
+
   const ESPACO_ENTRE_CONSULTAS_MS = 2500;
   let consultando = false;
 
@@ -779,15 +804,9 @@
         let reconhecido = false;
         let motivo = null;
         try {
-          const resposta = await fetchOriginal.call(window, url, {
-            method: 'GET',
-            credentials: 'include',
-            headers: { Accept: 'application/json, text/plain, */*', ...(cabecalhosDoPainel.get(new URL(url).origin) || {}) },
-          });
+          const resposta = await consultarMi(url, 'application/json, text/plain, */*');
           status = resposta.status;
-          registrarRespostaPainel(url, status, resposta.redirected ? resposta.url : null);
-          const texto = await resposta.text();
-          registrarEstrutura(url, status, texto);
+          const texto = resposta.texto;
           if (status >= 200 && status <= 299) reconhecido = tentarExtrairEEmitir(url, texto, 'consulta');
           if (!reconhecido) motivo = status >= 200 && status <= 299 ? 'formato_desconhecido' : `http_${status}`;
         } catch {
@@ -1049,7 +1068,7 @@
 
   // Itens de uma página da lista: JSON (lista de pedidos) ou HTML (links
   // .../orders/<uuid>). Na lista de pedidos, o id É de pedido: sai confirmado.
-  function itensDaPagina(texto) {
+  function itensDaPagina(texto, escopo) {
     let itens = [];
     try {
       const json = JSON.parse(texto);
@@ -1066,7 +1085,7 @@
     } catch {
       if (pareceHtml(texto)) itens = resumosDoHtml(texto);
     }
-    return itens.map((i) => ({ ...i, incerto: false, fonte: 'lista' }));
+    return itens.map((i) => ({ ...i, incerto: false, fonte: 'lista', origem: `lista:${escopo}` }));
   }
 
   const ESPACO_ENTRE_PAGINAS_MS = 2500;
@@ -1088,19 +1107,14 @@
       await new Promise((r) => setTimeout(r, ESPACO_ENTRE_PAGINAS_MS));
       let texto = '';
       try {
-        const resposta = await fetchOriginal.call(window, url, {
-          method: 'GET', credentials: 'include',
-          headers: { Accept: 'application/json, text/html, */*', ...(cabecalhosDoPainel.get(new URL(url).origin) || {}) },
-        });
+        const resposta = await consultarMi(url, 'application/json, text/html, */*');
         status = resposta.status;
-        registrarRespostaPainel(url, status, resposta.redirected ? resposta.url : null);
-        texto = await resposta.text();
-        registrarEstrutura(url, status, texto);
+        texto = resposta.texto;
       } catch {
         return { pagina, status, motivo: 'erro_rede', achados };
       }
       if (status < 200 || status > 299) return { pagina, status, motivo: `http_${status}`, achados };
-      const itens = itensDaPagina(texto);
+      const itens = itensDaPagina(texto, modelo.escopo || 'geral');
       const novos = itens.filter((i) => !vistos.has(i.id));
       if (itens.length === 0) return { pagina, status, motivo: 'pagina_vazia', achados };
       if (itens.every((i) => desta.has(i.id))) return { pagina, status, motivo: 'pagina_repetida', achados };
@@ -1268,7 +1282,7 @@
           const x = v[k];
           if (CHAVE_ID_PEDIDO.test(k) && typeof x === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x)) {
             const id = x.toLowerCase();
-            itens.set(id, { id, codigo: null, marca: null, assinatura: hashTexto(JSON.stringify(v).slice(0, 2000)), criadoEm: null, incerto: true });
+            itens.set(id, { id, codigo: null, marca: null, assinatura: hashTexto(JSON.stringify(v).slice(0, 2000)), criadoEm: null, origem: 'aviso', incerto: true });
           } else andar(x, prof - 1);
         }
       };

@@ -54,7 +54,9 @@ async function getConfig() {
 
 async function getStats() {
   const { [STORAGE_KEYS.stats]: stats } = await chrome.storage.local.get(STORAGE_KEYS.stats);
-  const hoje = new Date().toISOString().slice(0, 10);
+  // Dia do relógio local: em UTC o contador zerava às 21h, no meio do turno.
+  const d = new Date();
+  const hoje = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   if (!stats || stats.diaReferencia !== hoje) {
     return { pedidosHoje: 0, enviados: 0, falhas: 0, ultimoEnvioEm: null, diaReferencia: hoje };
   }
@@ -77,26 +79,53 @@ async function salvarPendentes(pendentes) {
   await chrome.storage.local.set({ [STORAGE_KEYS.pendentes]: pendentes });
 }
 
-async function marcarPendente(payload, motivo) {
-  if (!payload?.id) return; // sem id não há como indexar/retentar depois
-  const pendentes = await getPendentes();
-  const atual = pendentes[payload.id];
-  pendentes[payload.id] = {
-    payload,
-    tentativas: (atual?.tentativas ?? 0) + 1,
-    primeiraFalhaEm: atual?.primeiraFalhaEm ?? new Date().toISOString(),
-    ultimaTentativaEm: new Date().toISOString(),
-    ultimoMotivo: motivo,
-  };
-  await salvarPendentes(pendentes);
+// v1.11.0 — fila de envio. O pedido é GUARDADO antes de ser enviado e só sai da
+// fila quando o VERYS confirma AQUELA versão dele:
+//   * Chrome/computador encerrado no meio do envio: continua na fila;
+//   * pedido alterado durante um envio: a versão nova é enviada em seguida, e a
+//     confirmação da antiga nunca a remove (o VERYS usa a última captura para
+//     frete, desconto e motoboy — a ordem importa);
+//   * um envio por vez para o mesmo pedido;
+//   * toda leitura+gravação da fila passa por emSerie (pedidos simultâneos não
+//     se sobrescrevem).
+// Entrada: { payload, versao, guardadoEm, tentativas, falhasPedido,
+//            primeiraFalhaEm, ultimaTentativaEm, ultimoMotivo, proximaEm }
+const ENVIO_LIMITE_MS = 25 * 1000; // < 30 s: antes de o Chrome encerrar o service worker
+const ENVIOS_SIMULTANEOS = 3; // reenvio da fila
+const MAX_FALHAS_SERVIDOR_SEGUIDAS = 3;
+const FILA_RECENTE_MS = 60 * 1000;
+
+async function guardarParaEnvio(payload) {
+  await emSerie(async () => {
+    const pendentes = await getPendentes();
+    const atual = pendentes[payload.id];
+    pendentes[payload.id] = {
+      ...(atual ?? { tentativas: 0, primeiraFalhaEm: null, ultimaTentativaEm: null, ultimoMotivo: null, guardadoEm: new Date().toISOString() }),
+      payload,
+      versao: (atual?.versao ?? 0) + 1,
+      proximaEm: null,
+    };
+    await salvarPendentes(pendentes);
+  });
 }
 
-async function removerPendente(uuid) {
-  const pendentes = await getPendentes();
-  if (pendentes[uuid]) {
-    delete pendentes[uuid];
-    await salvarPendentes(pendentes);
-  }
+// Falha geral (rede, chave, limite, sem configuração): não é culpa do pedido,
+// nunca atrasa a próxima tentativa dele.
+function falhaGeral(motivo) {
+  return ['erro_rede', 'sem_configuracao', 'http_401', 'http_403', 'http_429'].includes(motivo);
+}
+
+// Pedido recusado várias vezes seguidas: 5, 10, 20, 40 e no máximo 60 min
+// entre tentativas. Continua guardado para sempre — nunca é descartado.
+function proximaTentativa(falhasPedido, agoraMs) {
+  if (falhasPedido < 3) return null;
+  return new Date(agoraMs + Math.min(5 * 2 ** (falhasPedido - 3), 60) * 60 * 1000).toISOString();
+}
+
+// Pedidos que contam como fila parada: já falharam, ou guardados há mais de
+// 1 min (um envio em andamento normal não é fila).
+function filaParada(pendentes, agoraMs) {
+  return Object.entries(pendentes).filter(([, p]) => p.tentativas > 0 || !p.guardadoEm || agoraMs - Date.parse(p.guardadoEm) > FILA_RECENTE_MS);
 }
 
 async function garantirAlarmeRetentativa() {
@@ -124,8 +153,12 @@ async function garantirAlarmeRetentativa() {
 // por isso (ex.: token inválido pode devolver um corpo diferente) — só o
 // campo `ok` explicitamente `false` conta.
 async function tentarEnviar(payload, config) {
+  // Sem resposta em ENVIO_LIMITE_MS = falha de rede (o pedido segue na fila).
+  const limite = typeof AbortController === 'function' ? new AbortController() : null;
+  const relogio = limite ? setTimeout(() => limite.abort(), ENVIO_LIMITE_MS) : null;
   try {
     const resposta = await fetch(config.ingestUrl, {
+      ...(limite ? { signal: limite.signal } : {}),
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -148,51 +181,133 @@ async function tentarEnviar(payload, config) {
       return { enviado: true, corpo: corpoJson };
     }
 
-    console.error('[VERYS Capture Agent] ingest-mi-order recusou ou sincronizou parcialmente o pedido:', resposta.status, corpoTexto);
+    // Só o status e os avisos (códigos): nunca o corpo inteiro, que traz ids internos.
+    console.error('[VERYS Capture Agent] ingest-mi-order recusou ou sincronizou parcialmente o pedido:', resposta.status, corpoJson?.avisos ?? corpoJson?.error ?? null);
     return { enviado: false, motivo: `http_${resposta.status}` };
   } catch (err) {
-    console.error('[VERYS Capture Agent] Falha de rede ao enviar pedido observado:', err);
+    console.error('[VERYS Capture Agent] Falha de rede ao enviar pedido observado:', err?.message ?? 'erro');
     return { enviado: false, motivo: 'erro_rede' };
+  } finally {
+    if (relogio !== null) clearTimeout(relogio);
   }
+}
+
+const emEnvio = new Map(); // id -> { denovo, promessa }
+
+// Envia o pedido guardado. Se já há um envio dele em andamento, pede mais uma
+// volta (a versão nova sai logo depois da atual).
+function enviarGuardado(id) {
+  const atual = emEnvio.get(id);
+  if (atual) {
+    atual.denovo = true;
+    return atual.promessa;
+  }
+  const controle = { denovo: false, promessa: null };
+  emEnvio.set(id, controle);
+  controle.promessa = (async () => {
+    try {
+      let r;
+      do {
+        controle.denovo = false;
+        r = await enviarUmaVez(id);
+      } while (controle.denovo);
+      return r;
+    } finally {
+      emEnvio.delete(id);
+    }
+  })();
+  return controle.promessa;
+}
+
+async function enviarUmaVez(id) {
+  const [config, pendentes] = await Promise.all([getConfig(), emSerie(getPendentes)]);
+  const entrada = pendentes[id];
+  if (!entrada) return { enviado: true };
+  const configurado = !!(config?.ingestUrl && config?.token);
+  if (!configurado) console.warn('[VERYS Capture Agent] Configuração ausente — pedido guardado, ainda não enviado. Configure em Opções.');
+  const resultado = configurado ? await tentarEnviar(entrada.payload, config) : { enviado: false, motivo: 'sem_configuracao' };
+  await emSerie(async () => {
+    const agoraMs = Date.now();
+    const agora = new Date(agoraMs).toISOString();
+    const fila = await getPendentes();
+    const p = fila[id];
+    if (p) {
+      if (!resultado.enviado) {
+        p.tentativas = (p.tentativas ?? 0) + 1;
+        p.falhasPedido = falhaGeral(resultado.motivo) ? (p.falhasPedido ?? 0) : (p.falhasPedido ?? 0) + 1;
+        p.primeiraFalhaEm = p.primeiraFalhaEm ?? agora;
+        p.ultimaTentativaEm = agora;
+        p.ultimoMotivo = resultado.motivo;
+        p.proximaEm = falhaGeral(resultado.motivo) ? null : proximaTentativa(p.falhasPedido, agoraMs);
+      } else if (p.versao === entrada.versao) {
+        delete fila[id];
+      } else {
+        // Confirmou a versão antiga; a nova segue na fila, como recém-guardada.
+        fila[id] = { ...p, tentativas: 0, falhasPedido: 0, primeiraFalhaEm: null, ultimoMotivo: null, proximaEm: null, guardadoEm: agora };
+      }
+      await salvarPendentes(fila);
+    }
+    if (!configurado) return;
+    const stats = await getStats();
+    await atualizarStats(resultado.enviado
+      ? { pedidosHoje: stats.pedidosHoje + 1, enviados: stats.enviados + 1, ultimoEnvioEm: agora }
+      : { falhas: stats.falhas + 1 });
+  });
+  return resultado;
 }
 
 async function enviarParaIngest(payload) {
-  const config = await getConfig();
-  if (!config?.ingestUrl || !config?.token) {
-    console.warn('[VERYS Capture Agent] Configuração ausente — pedido observado, mas não enviado. Configure em Opções.');
+  if (!payload?.id) return; // sem id não há como guardar nem conferir depois
+  let guardado = true;
+  try {
+    await guardarParaEnvio(payload);
+  } catch (err) {
+    // Armazenamento indisponível: ainda assim tenta entregar uma vez.
+    guardado = false;
+    console.error('[VERYS Capture Agent] Não foi possível guardar o pedido na fila:', err?.message ?? 'erro');
+  }
+  if (!guardado) {
+    const config = await getConfig();
+    if (config?.ingestUrl && config?.token) await tentarEnviar(payload, config);
     return;
   }
-
-  const resultado = await tentarEnviar(payload, config);
-  if (resultado.enviado) {
-    const stats = await getStats();
-    await atualizarStats({ pedidosHoje: stats.pedidosHoje + 1, enviados: stats.enviados + 1, ultimoEnvioEm: new Date().toISOString() });
-    await removerPendente(payload.id);
-    return;
-  }
-
-  const stats = await getStats();
-  await atualizarStats({ falhas: stats.falhas + 1 });
-  // Nunca registra sucesso indevido e nunca descarta o pedido — fica
-  // pendente até uma retentativa confirmar sucesso de verdade (ou até
-  // alguém limpar manualmente, se um dia existir essa tela).
-  await marcarPendente(payload, resultado.motivo);
-  await garantirAlarmeRetentativa();
+  const resultado = await enviarGuardado(payload.id);
+  if (!resultado.enviado) await garantirAlarmeRetentativa();
 }
 
-// Reprocessa tudo que está pendente — chamada pelo alarme periódico e ao
-// (re)iniciar o service worker. Reaproveita enviarParaIngest (mesma
-// função da captura ao vivo): sucesso remove da fila, falha atualiza
-// tentativas/motivo e mantém pendente. ingest-mi-order já é idempotente
-// por mi_pedido_uuid — reenviar o mesmo payload nunca duplica pedido nem
-// movimentação de caixa, mesmo que uma captura ao vivo do mesmo pedido
-// aconteça quase ao mesmo tempo que uma retentativa dele.
-async function reprocessarPendentes() {
-  const pendentes = await getPendentes();
-  const uuids = Object.keys(pendentes);
-  if (uuids.length === 0) return;
-  for (const uuid of uuids) {
-    await enviarParaIngest(pendentes[uuid].payload);
+// Reenvia a fila — alarme de 5 min, sinal confirmado (a internet voltou) e
+// início do service worker. Uma rodada por vez, até 3 pedidos em paralelo, os
+// que esperam há mais tempo primeiro. Rede, chave ou limite: para a rodada (não
+// adianta insistir). Pedido recusado sozinho não impede os outros. O VERYS é
+// idempotente pelo id do pedido: reenviar nunca duplica pedido nem lançamento.
+let reprocessando = false;
+async function reprocessarPendentes({ soFalhaGeral = false } = {}) {
+  if (reprocessando) return;
+  reprocessando = true;
+  try {
+    const pendentes = await emSerie(getPendentes);
+    const agoraMs = Date.now();
+    const ids = Object.entries(pendentes)
+      // Pelo sinal (soFalhaGeral): só o que parou por rede/chave ou nem chegou a
+      // ser enviado; pedido recusado pelo VERYS espera o alarme de 5 min.
+      .filter(([, p]) => !soFalhaGeral || !p.ultimoMotivo || falhaGeral(p.ultimoMotivo))
+      .filter(([id, p]) => !emEnvio.has(id) && !(p.proximaEm && Date.parse(p.proximaEm) > agoraMs))
+      .sort((a, b) => ((a[1].ultimaTentativaEm || '') < (b[1].ultimaTentativaEm || '') ? -1 : 1))
+      .map(([id]) => id);
+    let parar = false;
+    let servidorSeguidas = 0;
+    const trabalhar = async () => {
+      while (ids.length > 0 && !parar) {
+        const r = await enviarGuardado(ids.shift());
+        if (r.enviado) { servidorSeguidas = 0; continue; }
+        if (falhaGeral(r.motivo)) parar = true;
+        servidorSeguidas = /^http_5/.test(r.motivo) ? servidorSeguidas + 1 : 0;
+        if (servidorSeguidas >= MAX_FALHAS_SERVIDOR_SEGUIDAS) parar = true;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(ENVIOS_SIMULTANEOS, ids.length) }, trabalhar));
+  } finally {
+    reprocessando = false;
   }
 }
 
@@ -313,7 +428,8 @@ async function montarSinal(agoraMs) {
   const abasVivas = Object.values(painel.abas || {}).filter((a) => agoraMs - Date.parse(a.vistoEm) <= ABA_PRESENTE_MS);
   const limiteRespostas = agoraMs - JANELA_RESPOSTAS_MS;
   const observados = podarObservados(observadosBrutos, agoraMs);
-  const pend = Object.values(pendentes);
+  const parados = filaParada(pendentes, agoraMs);
+  const pend = parados.map(([, p]) => p);
   const versao = typeof chrome.runtime.getManifest === 'function' ? chrome.runtime.getManifest().version : null;
   return {
     tipo: 'sinal_captura',
@@ -330,10 +446,10 @@ async function montarSinal(agoraMs) {
     },
     fila: {
       pendentes: pend.length,
-      maisAntigaEm: pend.reduce((min, p) => (!min || p.primeiraFalhaEm < min ? p.primeiraFalhaEm : min), null),
+      maisAntigaEm: pend.reduce((min, p) => { const em = p.primeiraFalhaEm ?? p.guardadoEm ?? null; return em && (!min || em < min) ? em : min; }, null),
       // Só id e marca de cada pedido esperando reenvio (para o VERYS saber
       // de qual loja é) — nunca o pedido em si.
-      itens: Object.entries(pendentes).slice(0, MAX_OBSERVADOS).map(([id, p]) => ({ id, marca: marcaDoPayload(p.payload) })),
+      itens: parados.slice(0, MAX_OBSERVADOS).map(([id, p]) => ({ id, marca: marcaDoPayload(p.payload) })),
     },
     pedidos: {
       ultimoVistoEm: Object.values(observados).reduce((max, o) => (!max || o.vistoEm > max ? o.vistoEm : max), null),
@@ -361,6 +477,7 @@ async function enviarSinal() {
   const enviadoEm = Date.now();
   const sinal = await montarSinal(enviadoEm);
   const resultado = await tentarEnviar(sinal, config);
+  if (resultado.enviado) reprocessarPendentes({ soFalhaGeral: true }).catch(() => {}); // o VERYS respondeu: a fila anda já
   const situacao = resultado.enviado && resultado.corpo && typeof resultado.corpo.situacao === 'object' ? resultado.corpo.situacao : null;
   if (resultado.enviado && Array.isArray(resultado.corpo?.paraConferir)) {
     await registrarParaConferir(resultado.corpo.paraConferir);
@@ -430,7 +547,9 @@ const PAUSA_SESSAO_MS = 10 * 60 * 1000;
 const PAUSA_LIMITE_MS = 5 * 60 * 1000; // 429
 const PAUSA_SERVIDOR_MS = 2 * 60 * 1000; // 5xx
 const PAUSA_SEM_CONEXAO_MS = 60 * 1000; // erro de rede: tenta de novo logo
-const MAX_PEDIDOS_SYNC = 400;
+// v1.11.0: era 400 — com mais pedidos que isso nas 24 h da varredura, a poda
+// tirava os MAIS NOVOS (1ª página) e eles voltavam como "novos", sem fim.
+const MAX_PEDIDOS_SYNC = 2000;
 const MAX_INCERTOS_POR_RODADA = 2;
 // Pedidos que o VERYS pede para conferir (em andamento lá, sem sincronizar):
 // consultados mesmo fora das janelas acima — é a recuperação depois de queda.
@@ -470,13 +589,16 @@ function syncVazio() {
 
 const idValido = (id) => typeof id === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(id);
 
+const idadeRef = (p) => p.criadoEm || p.listaEm || p.detalheEm || '';
+
 function podarSync(sync, agoraMs) {
   const limite = agoraMs - JANELA_ANDAMENTO_MS;
   const recente = (p) => [p.listaEm, p.detalheEm, p.criadoEm].some((t) => t && Date.parse(t) >= limite)
     || (p.conferirEm && Date.parse(p.conferirEm) >= agoraMs - JANELA_CONFERIR_MS);
   const vivos = Object.entries(sync.pedidos || {})
     .filter(([, p]) => recente(p))
-    .sort((a, b) => ((a[1].listaEm || a[1].detalheEm || '') < (b[1].listaEm || b[1].detalheEm || '') ? 1 : -1))
+    // Acima do teto saem primeiro os já concluídos; depois, os mais antigos.
+    .sort((a, b) => Number(!!a[1].final) - Number(!!b[1].final) || (idadeRef(a[1]) < idadeRef(b[1]) ? 1 : -1))
     .slice(0, MAX_PEDIDOS_SYNC);
   sync.pedidos = Object.fromEntries(vivos);
   sync.consultas = (sync.consultas || []).filter((c) => Date.parse(c.em) >= agoraMs - JANELA_RESPOSTAS_MS).slice(-200);
@@ -537,8 +659,19 @@ async function registrarLista(itens) {
       // tela aberta fica marcado (nunca é barrado por idade).
       if (it.fonte === 'lista') { p.incerto = false; if (!p.fonte) p.fonte = 'lista'; } else { p.naTela = true; }
       const assinatura = typeof it.assinatura === 'string' ? it.assinatura.slice(0, 32) : null;
-      if (!p.listaEm || (assinatura && p.assinatura !== assinatura)) p.mudouEm = agora;
-      p.assinatura = assinatura;
+      // v1.11.0: a assinatura só se compara com a da MESMA origem (JSON do
+      // painel, HTML, aviso do MI, cada lista varrida) — cada uma tem campos
+      // próprios, e alternar entre telas não é mudança do pedido.
+      const origem = typeof it.origem === 'string' ? it.origem.slice(0, 80) : (it.fonte === 'lista' ? 'lista' : 'tela');
+      const vistas = p.assinaturas || {};
+      const mudou = !!assinatura && vistas[origem] !== undefined && vistas[origem] !== assinatura;
+      if (!p.listaEm || mudou) p.mudouEm = agora;
+      // Mudou depois de concluído (ex.: cancelado após a entrega): confere mais
+      // uma vez; se seguir concluído, o detalhe marca como final de novo.
+      if (mudou && p.final) p.final = false;
+      if (assinatura && (origem in vistas || Object.keys(vistas).length < 12)) vistas[origem] = assinatura;
+      p.assinaturas = vistas;
+      delete p.assinatura;
       p.listaEm = agora;
       if (typeof it.codigo === 'string') p.codigo = it.codigo.slice(0, 32);
       if (typeof it.marca === 'string') p.marca = it.marca.slice(0, 120);
@@ -791,7 +924,11 @@ async function registrarResultadoLista(msg) {
     const escopos = Array.isArray(msg?.escopos) ? msg.escopos.slice(0, 10).map((e) => ({ escopo: typeof e?.escopo === 'string' ? e.escopo.slice(0, 70) : null, paginas: Number(e?.paginas) || 0, achados: Number(e?.achados) || 0, status: Number(e?.status) || 0, motivo: typeof e?.motivo === 'string' ? e.motivo.slice(0, 30) : null })) : [];
     sync.listaUltima = { em: agora, paginas: Number(msg?.paginas) || 0, pedidos: Number(msg?.pedidos) || 0, status, motivo, ok, completa, padrao: !!msg?.padrao, escopos };
     sync.listaVezes = (sync.listaVezes || 0) + 1;
-    if (ok && completa) sync.listaCompletaEm = agora;
+    // Uma loja com erro só dela (ex.: 404) não refaz a varredura completa a cada
+    // 3 min: conta como feita se alguma lista foi lida e não houve falha geral.
+    const falhaDeTodos = status === 401 || status === 403 || status === 429 || status >= 500 || motivo === 'erro_rede';
+    const algumaLida = escopos.some((e) => ['pagina_vazia', 'pagina_repetida', 'limite_paginas', 'so_antigos', 'fim'].includes(e.motivo));
+    if (completa && (ok || (algumaLida && !falhaDeTodos))) sync.listaCompletaEm = agora;
     if (status === 401 || status === 403) {
       sync.pausaAte = new Date(agoraMs + PAUSA_SESSAO_MS).toISOString(); sync.pausaMotivo = 'sessao_mi';
     } else if (status === 429 || status >= 500) {
@@ -930,7 +1067,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           .then(() => registrarDetalhe(message.payload))
           .then(() => enviarParaIngest(message.payload));
       })
-      .then(() => sendResponse({ ok: true }));
+      .then(() => sendResponse({ ok: true }), () => sendResponse({ ok: false }));
     return true; // resposta assíncrona
   }
 
@@ -972,7 +1109,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'obter_stats') {
     Promise.all([getStats(), getPendentes(), montarSinal(Date.now()), lerChave(STORAGE_KEYS.ultimoSinal, null), lerSync()])
       .then(([stats, pendentes, sinal, ultimoSinal, sync]) => {
-        sendResponse({ ...stats, pendentes: Object.keys(pendentes).length, painel: sinal.painel, ultimoSinal, consulta: resumoConsulta(sync, Date.now()) });
+        sendResponse({ ...stats, pendentes: filaParada(pendentes, Date.now()).length, painel: sinal.painel, ultimoSinal, consulta: resumoConsulta(sync, Date.now()) });
       });
     return true;
   }
@@ -991,9 +1128,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // v1.8.3: sinal logo ao iniciar (não só depois de 2 min) — com outro
   // computador na loja, a decisão de consultor chega em segundos.
   enviarSinal().catch(() => {});
+  // Fila sempre com alarme: pedido guardado e não confirmado (Chrome fechado no
+  // meio do envio) é reenviado aqui.
+  await garantirAlarmeRetentativa();
   const pendentes = await getPendentes();
   if (Object.keys(pendentes).length > 0) {
-    await garantirAlarmeRetentativa();
     await reprocessarPendentes();
   }
 })();
