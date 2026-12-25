@@ -223,6 +223,13 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
   verificar('alarme da lista criado (3 min)', bg.alarmes.get('verys_mi_lista')?.periodInMinutes === 3);
   const autorizar = () => { const s = bg.dados.verys_mi_sync ?? { modelo: null, pedidos: {}, consultas: [] }; bg.dados.verys_mi_sync = { ...s, consultor: true, consultorAte: new Date(bg.agora() + 3.5 * 60000).toISOString(), consultarApos: null }; };
   await bg.msg({ type: 'painel_presente', paginaLogin: false });
+  // v1.10.2: sem endereço guardado, ainda pede a varredura (a página usa os que aprendeu)
+  autorizar(); bg.abasMsgs.length = 0;
+  await bg.alarme('verys_mi_lista');
+  const semEnd = bg.abasMsgs.filter((m) => m.msg.type === 'buscar_lista').at(-1)?.msg;
+  verificar('sem endereço guardado: pede a varredura mesmo assim (modelos vazios)', semEnd && Array.isArray(semEnd.modelos) && semEnd.modelos.length === 0, semEnd);
+  await bg.msg({ type: 'lista_resultado', paginas: 0, pedidos: 0, status: 0, motivo: 'sem_modelo', padrao: false, escopos: [] });
+  bg.dados.verys_mi_sync.listaCompletaEm = null; bg.dados.verys_mi_sync.consultor = false; bg.dados.verys_mi_sync.consultorAte = null; bg.abasMsgs.length = 0;
   await bg.msg({ type: 'modelo_lista', modelo: { url: BASE + '/orders?page={pagina}', padrao: true } });
   // sem autorização de consultor: não varre
   bg.abasMsgs.length = 0;
@@ -277,4 +284,4 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
 }
 
 if (falhou) { console.error('\n=== TESTE FALHOU ==='); process.exit(1); }
-console.log('\n=== LISTA COMPLETA (v1.10.1): TODOS OS PASSOS OK ===');
+console.log('\n=== LISTA COMPLETA (v1.10.2): TODOS OS PASSOS OK ===');

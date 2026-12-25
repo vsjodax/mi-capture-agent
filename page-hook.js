@@ -1016,11 +1016,15 @@
     return { escopo: `${m[1].toLowerCase() === 'franchises' ? 'conta' : 'loja'}:${m[2].toLowerCase()}`, url: u.href.replace('__PAGINA__', '{pagina}') };
   }
 
+  // Reavisa a extensão no máximo a cada 2 min (v1.10.2): o aviso feito na
+  // abertura da página pode sair antes de a extensão estar escutando.
+  const REAVISO_MODELO_MS = 2 * 60 * 1000;
   function guardarModeloLista(escopo, url, padrao) {
     const atual = modelosLista.get(escopo);
-    if (atual && (atual.url === url || (padrao && !atual.padrao))) return;
+    if (atual && padrao && !atual.padrao) return;
+    if (atual && atual.url === url && Date.now() - (atual.avisadoEm || 0) < REAVISO_MODELO_MS) return;
     const modelo = { escopo, url, padrao };
-    modelosLista.set(escopo, modelo);
+    modelosLista.set(escopo, { ...modelo, avisadoEm: Date.now() });
     window.postMessage({ channel: CHANNEL, tipo: 'modelo_lista', modelo }, '*');
   }
 

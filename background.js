@@ -803,7 +803,6 @@ async function registrarResultadoLista(msg) {
 function planoDeVarredura(sync, agoraMs) {
   if (!podeConsultarAgora(sync, agoraMs)) return null;
   if (sync.pausaAte && Date.parse(sync.pausaAte) > agoraMs) return null;
-  if (!sync.modelosLista || Object.keys(sync.modelosLista).length === 0) return null;
   if (sync.varredura && agoraMs - Date.parse(sync.varredura.em) < VARREDURA_EXPIRA_MS) return null; // uma por vez
   const completa = !sync.listaCompletaEm || agoraMs - Date.parse(sync.listaCompletaEm) >= COMPLETA_A_CADA_MS;
   return { completa, paginas: completa ? PAGINAS_COMPLETA : PAGINAS_RAPIDA };
@@ -822,7 +821,9 @@ async function rodadaDeLista() {
     s.varredura = { em: new Date(agoraMs).toISOString(), completa: plano.completa };
     await chrome.storage.local.set({ [STORAGE_KEYS.sync]: s });
   });
-  await chrome.tabs.sendMessage(aba, { type: 'buscar_lista', paginas: plano.paginas, modelos: Object.values(sync.modelosLista) }).catch(() => {});
+  // Sem endereço guardado, a página usa os que ela mesma aprendeu (v1.10.2);
+  // sem nenhum, responde sem_modelo (aparece no diagnóstico).
+  await chrome.tabs.sendMessage(aba, { type: 'buscar_lista', paginas: plano.paginas, modelos: Object.values(sync.modelosLista || {}) }).catch(() => {});
 }
 
 // Função pura: o pedido detalhado pode ir ao VERYS? Bloqueia só o achado
