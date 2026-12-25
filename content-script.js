@@ -42,8 +42,18 @@
       repassar({ type: 'detalhe_resultado', id, status, reconhecido, motivo });
       return;
     }
-    // Mensagem que este próprio script manda ao page-hook — não é pedido.
-    if (event.data.tipo === 'buscar_detalhes') return;
+    // v1.10.0: endereço da lista de pedidos (sem token) e resultado de cada varredura.
+    if (event.data.tipo === 'modelo_lista') {
+      repassar({ type: 'modelo_lista', modelo: event.data.modelo });
+      return;
+    }
+    if (event.data.tipo === 'lista_resultado') {
+      const { paginas, pedidos, status, motivo, padrao } = event.data;
+      repassar({ type: 'lista_resultado', paginas, pedidos, status, motivo, padrao });
+      return;
+    }
+    // Mensagens que este próprio script manda ao page-hook — não são pedido.
+    if (event.data.tipo === 'buscar_detalhes' || event.data.tipo === 'buscar_lista') return;
 
     if (!event.data.payload) return;
     repassar({ type: 'pedido_observado', payload: event.data.payload });
@@ -53,6 +63,11 @@
   // aqui só repassa ao page-hook, que faz a consulta de leitura no painel.
   try {
     chrome.runtime.onMessage.addListener((mensagem, _remetente, responder) => {
+      if (mensagem?.type === 'buscar_lista') {
+        window.postMessage({ channel: CHANNEL, tipo: 'buscar_lista', paginas: mensagem.paginas, modelo: mensagem.modelo ?? null }, '*');
+        responder({ aceito: true });
+        return false;
+      }
       if (mensagem?.type !== 'buscar_detalhes' || !Array.isArray(mensagem.pedidos)) return false;
       window.postMessage({ channel: CHANNEL, tipo: 'buscar_detalhes', pedidos: mensagem.pedidos, modelo: mensagem.modelo ?? null }, '*');
       responder({ aceito: true });

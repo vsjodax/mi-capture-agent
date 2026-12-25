@@ -157,6 +157,54 @@
     return codigo ? codigo : null;
   }
 
+  // Valores que o MI informa SEPARADAMENTE no pedido (frete, taxa de serviço,
+  // descontos). Até 18/10/2026 uma instalação na loja enviava
+  // freightPrice/serviceFee/discount, mas nenhuma versão deste repositório
+  // enviava -- desde a atualização de 19-20/10 o VERYS passou a gravar
+  // taxa_entrega = 0 em todo pedido. Conferido em 2.856 pedidos reais
+  // (set/2026 a 18/10): total = subtotal + freightPrice + serviceFee -
+  // discount em 100% deles. `total`/`subtotal` continuam exatamente como
+  // antes (o total original do pedido nunca muda aqui).
+  //
+  // Só envia valor que vier como NÚMERO finito: campo ausente (ex.: captura
+  // pela LISTA, que não traz esses campos) continua AUSENTE no payload --
+  // nunca vira 0. Zero só quando o próprio MI informa zero (frete grátis).
+  const CAMPOS_DESCONTO_DETALHE = [
+    'couponDiscount', 'externalDiscount', 'manualDiscount', 'marketplaceDiscount', 'nextOrderDiscount',
+    'paymentDiscount', 'paymentMethodDiscount', 'promotionDiscount', 'sponsorDiscount', 'cashback',
+  ];
+  const CAMPOS_OUTRAS_TAXAS = ['tip', 'minOrderFee', 'couvert', 'donation'];
+
+  function numeroInformado(valor) {
+    return typeof valor === 'number' && Number.isFinite(valor) ? valor : undefined;
+  }
+
+  function camposNumericos(order, campos) {
+    const resultado = {};
+    campos.forEach((campo) => {
+      const valor = numeroInformado(order[campo]);
+      if (valor !== undefined) resultado[campo] = valor;
+    });
+    return Object.keys(resultado).length > 0 ? resultado : undefined;
+  }
+
+  function normalizarTotal(order) {
+    const total = { subTotal: order.subtotal, orderAmount: order.total };
+    const frete = numeroInformado(order.freightPrice);
+    if (frete !== undefined) total.freightPrice = frete;
+    const taxaServico = numeroInformado(order.serviceFee);
+    if (taxaServico !== undefined) total.serviceFee = taxaServico;
+    const desconto = numeroInformado(order.discount);
+    if (desconto !== undefined) total.discount = desconto;
+    // Detalhe dos descontos e outras taxas: só para conferência (fica no
+    // payload_bruto do VERYS) -- nenhum destes entra no total aqui.
+    const descontosDetalhe = camposNumericos(order, CAMPOS_DESCONTO_DETALHE);
+    if (descontosDetalhe) total.descontosDetalhe = descontosDetalhe;
+    const outrasTaxas = camposNumericos(order, CAMPOS_OUTRAS_TAXAS);
+    if (outrasTaxas) total.outrasTaxas = outrasTaxas;
+    return total;
+  }
+
   // DIAGNÓSTICO TEMPORÁRIO — mantido como rede de segurança enquanto
   // normalizarMotoboy() é confirmado contra mais pedidos reais (captura
   // passa pelo ingest-mi-order sem mudança nenhuma, já que ele grava
@@ -233,7 +281,7 @@
         phone: { number: order.mobilePhone ?? '' },
       },
       items: order.items ?? [],
-      total: { subTotal: order.subtotal, orderAmount: order.total },
+      total: normalizarTotal(order),
       payment: normalizarPagamento(order),
       address: normalizarEndereco(order),
       motoboy: normalizarMotoboy(order),
@@ -929,6 +977,7 @@
       const tipo = classificarResposta(url, status, urlFinal);
       if (!tipo) return;
       if (tipo === 'ok') aprenderContaDoPainel(url);
+      if (tipo === 'ok') aprenderModeloLista(url);
       const agora = new Date().toISOString();
       if (tipo === 'ok') {
         estadoPainel.ultimaRespostaOkEm = agora;
@@ -942,6 +991,136 @@
       // Nunca deixa o sinal interferir na chamada real do Menu Integrado.
     }
   }
+
+  // --- Lista completa de pedidos (v1.10.0) ---
+  // A captura não depende mais da tela aberta pelo operador: o service worker
+  // pede, no ritmo dele, a varredura da lista de pedidos do painel (todas as
+  // lojas da conta), página por página. Cada pedido achado entra na fila de
+  // detalhes (mesma consulta de leitura da v1.8.0). Endereço da lista:
+  //   * aprendido de uma requisição real do painel a .../orders(.json)?…
+  //     (lista da conta ou da loja), com o número da página trocado;
+  //   * enquanto não aprende: padrão /panel/franchises/<conta>/orders?page=N
+  //     (diagnóstico de 28/11/2026), com a conta das rotas operacionais.
+  // Só leitura (GET, sessão do próprio painel); nada é enviado a terceiros.
+  const ROTA_LISTA = /^\/panel\/(franchises|restaurants)\/([a-z0-9][a-z0-9_-]{1,60})\/orders(\.json)?$/i;
+  let modeloLista = null; // { url: '...{pagina}...', padrao: bool }
+  let modeloListaPadraoEnviado = false;
+
+  function modeloListaDaUrl(href) {
+    const u = new URL(href);
+    if (!ROTA_LISTA.test(u.pathname)) return null;
+    u.searchParams.set('page', '__PAGINA__');
+    return u.href.replace('__PAGINA__', '{pagina}');
+  }
+
+  function aprenderModeloLista(url) {
+    try {
+      const base = typeof location !== 'undefined' ? location.href : 'https://painel.menuintegrado.com.br/';
+      const u = new URL(url, base);
+      if (!ehDoMenuIntegrado(u.href)) return;
+      const lista = modeloListaDaUrl(u.href);
+      if (lista) {
+        // Lista da CONTA (todas as lojas) prevalece sobre a de uma loja só.
+        const daConta = /\/panel\/franchises\//i.test(lista);
+        if (modeloLista && !modeloLista.padrao && !daConta && /\/panel\/franchises\//i.test(modeloLista.url)) return;
+        if (modeloLista && modeloLista.url === lista) return;
+        modeloLista = { url: lista, padrao: false };
+        window.postMessage({ channel: CHANNEL, tipo: 'modelo_lista', modelo: modeloLista }, '*');
+        return;
+      }
+      // Conta operacional: a das rotas de despacho/pedidos (não a de relatórios).
+      const m = u.pathname.match(/^\/panel\/franchises\/([a-z0-9][a-z0-9_-]{1,60})\/orders\//i);
+      if (m && !modeloLista && !modeloListaPadraoEnviado) {
+        modeloListaPadraoEnviado = true;
+        modeloLista = { url: `${u.origin}/panel/franchises/${m[1]}/orders?page={pagina}`, padrao: true };
+        window.postMessage({ channel: CHANNEL, tipo: 'modelo_lista', modelo: modeloLista }, '*');
+      }
+    } catch {
+      // Nunca interfere no painel.
+    }
+  }
+
+  // Itens de uma página da lista: JSON (lista de pedidos) ou HTML (links
+  // .../orders/<uuid>). Na lista de pedidos, o id É de pedido: sai confirmado.
+  function itensDaPagina(texto) {
+    let itens = [];
+    try {
+      const json = JSON.parse(texto);
+      coletarResumos(json, 3, itens);
+      if (itens.length === 0) {
+        // Lista simples [{uuid, receivedAt, status, total}] (orders.json da conta).
+        const arr = Array.isArray(json) ? json : [];
+        for (const o of arr.slice(0, 300)) {
+          if (!o || typeof o.uuid !== 'string' || !/^[0-9a-f-]{36}$/i.test(o.uuid)) continue;
+          itens.push({ id: o.uuid.toLowerCase(), codigo: null, marca: null, criadoEm: typeof o.receivedAt === 'string' ? o.receivedAt.slice(0, 40) : null,
+            assinatura: hashTexto(JSON.stringify([o.status ?? null, o.total ?? null, o.statusColor ?? null])) });
+        }
+      }
+    } catch {
+      if (pareceHtml(texto)) itens = resumosDoHtml(texto);
+    }
+    return itens.map((i) => ({ ...i, incerto: false, fonte: 'lista' }));
+  }
+
+  const ESPACO_ENTRE_PAGINAS_MS = 2500;
+  let varrendo = false;
+
+  async function varrerLista(maxPaginas, modeloGuardado) {
+    if (varrendo) return;
+    varrendo = true;
+    const vistos = new Set();
+    let pagina = 1;
+    let motivo = 'fim';
+    let status = 0;
+    try {
+      const modelo = modeloLista || modeloGuardado;
+      if (!modelo || typeof modelo.url !== 'string' || !modelo.url.includes('{pagina}')) { motivo = 'sem_modelo'; return; }
+      for (; pagina <= maxPaginas; pagina++) {
+        const url = modelo.url.split('{pagina}').join(String(pagina));
+        if (!ehDoMenuIntegrado(url)) { motivo = 'endereco_invalido'; break; }
+        if (pagina > 1) await new Promise((r) => setTimeout(r, ESPACO_ENTRE_PAGINAS_MS));
+        let texto = '';
+        try {
+          const resposta = await fetchOriginal.call(window, url, {
+            method: 'GET', credentials: 'include',
+            headers: { Accept: 'application/json, text/html, */*', ...(cabecalhosDoPainel.get(new URL(url).origin) || {}) },
+          });
+          status = resposta.status;
+          registrarRespostaPainel(url, status, resposta.redirected ? resposta.url : null);
+          texto = await resposta.text();
+          registrarEstrutura(url, status, texto);
+        } catch {
+          motivo = 'erro_rede';
+          break;
+        }
+        if (status < 200 || status > 299) { motivo = `http_${status}`; break; }
+        const itens = itensDaPagina(texto);
+        const novos = itens.filter((i) => !vistos.has(i.id));
+        // Página vazia, ou repetida (o MI ignorou o número da página): acabou.
+        if (novos.length === 0) { motivo = itens.length === 0 ? 'pagina_vazia' : 'pagina_repetida'; break; }
+        for (const i of novos) vistos.add(i.id);
+        window.postMessage({ channel: CHANNEL, tipo: 'lista_pedidos', itens: novos }, '*');
+      }
+      if (pagina > maxPaginas) motivo = 'limite_paginas';
+    } finally {
+      varrendo = false;
+      window.postMessage({ channel: CHANNEL, tipo: 'lista_resultado', paginas: Math.min(pagina, maxPaginas), pedidos: vistos.size, status, motivo,
+        padrao: !!(modeloLista || modeloGuardado || {}).padrao }, '*');
+    }
+  }
+
+  if (typeof window.addEventListener === 'function') window.addEventListener('message', (event) => {
+    try {
+      if (event.source !== window || !event.data || event.data.channel !== CHANNEL) return;
+      if (event.data.tipo !== 'buscar_lista') return;
+      const max = Math.max(1, Math.min(Number(event.data.paginas) || 1, 20));
+      varrerLista(max, event.data.modelo || null);
+    } catch {
+      // Idem.
+    }
+  });
+  // Tela de lista aberta pelo operador (inclusive troca de página com recarga): ensina o endereço.
+  if (typeof location !== 'undefined' && location.href) aprenderModeloLista(location.href);
 
   // --- fetch ---
   const fetchOriginal = window.fetch;

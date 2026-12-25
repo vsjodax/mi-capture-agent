@@ -342,7 +342,7 @@ async function montarSinal(agoraMs) {
     // v1.7.1: estrutura das respostas do painel (sem valores) — base para
     // ler automaticamente o que o painel recebe sozinho.
     diagnostico: {
-      rotas: Object.values(painel.rotas || {}).sort((a, b) => b.vezes - a.vezes).slice(0, 40),
+      rotas: [...diagnosticoLista(await lerSync()), ...Object.values(painel.rotas || {}).sort((a, b) => b.vezes - a.vezes).slice(0, 39)],
     },
   };
 }
@@ -533,6 +533,9 @@ async function registrarLista(itens) {
       if (!it || !idValido(it.id)) continue;
       const p = sync.pedidos[it.id] || { falhas: 0, incerto: !!it.incerto };
       if (p.descartado) continue;
+      // v1.10.0: id da lista de pedidos é de pedido (confirmado); o que vem da
+      // tela aberta fica marcado (nunca é barrado por idade).
+      if (it.fonte === 'lista') { p.incerto = false; if (!p.fonte) p.fonte = 'lista'; } else { p.naTela = true; }
       const assinatura = typeof it.assinatura === 'string' ? it.assinatura.slice(0, 32) : null;
       if (!p.listaEm || (assinatura && p.assinatura !== assinatura)) p.mudouEm = agora;
       p.assinatura = assinatura;
@@ -736,6 +739,107 @@ async function importarObservados() {
   });
 }
 
+// --- Lista completa de pedidos (v1.10.0) ---
+// O consultor varre a lista de pedidos do painel sozinho: a cada 3 min as
+// primeiras páginas (pedidos novos e mudanças) e a cada 20 min a lista até
+// 12 páginas (recupera o que ficou para trás). Cada pedido achado entra na
+// fila de detalhes (escolherConsultas), no mesmo limite global de consultas.
+// Pedido achado SÓ pela varredura e criado há mais de 12 h não é enviado ao
+// VERYS (nunca cria pedido em turno/caixa já fechado); quem aparece na tela
+// segue como sempre.
+const ALARME_LISTA = 'verys_mi_lista';
+const INTERVALO_LISTA_MINUTOS = 3;
+const PAGINAS_RAPIDA = 2;
+const PAGINAS_COMPLETA = 12;
+const COMPLETA_A_CADA_MS = 20 * 60 * 1000;
+const IDADE_MAX_SO_LISTA_MS = 12 * 60 * 60 * 1000;
+const VARREDURA_EXPIRA_MS = 2 * 60 * 1000;
+
+async function registrarModeloLista(modelo) {
+  if (!modelo || typeof modelo.url !== 'string' || !modelo.url.includes('{pagina}')) return;
+  let u;
+  try { u = new URL(modelo.url.split('{pagina}').join('1')); } catch { return; }
+  const host = u.hostname;
+  if (!(host === 'menuintegrado.com.br' || host.endsWith('.menuintegrado.com.br'))) return;
+  await emSerie(async () => {
+    const sync = await lerSync();
+    // Padrão nunca substitui um endereço aprendido de uma lista real.
+    if (modelo.padrao && sync.modeloLista && !sync.modeloLista.padrao) return;
+    sync.modeloLista = { url: modelo.url.slice(0, 400), padrao: !!modelo.padrao, aprendidoEm: new Date().toISOString() };
+    await chrome.storage.local.set({ [STORAGE_KEYS.sync]: sync });
+  });
+}
+
+async function registrarResultadoLista(msg) {
+  await emSerie(async () => {
+    const sync = await lerSync();
+    const agoraMs = Date.now();
+    const agora = new Date(agoraMs).toISOString();
+    const status = Number(msg?.status) || 0;
+    const motivo = typeof msg?.motivo === 'string' ? msg.motivo.slice(0, 40) : 'desconhecido';
+    const completa = !!sync.varredura?.completa;
+    const ok = ['pagina_vazia', 'pagina_repetida', 'limite_paginas', 'fim'].includes(motivo);
+    sync.varredura = null;
+    sync.listaUltima = { em: agora, paginas: Number(msg?.paginas) || 0, pedidos: Number(msg?.pedidos) || 0, status, motivo, ok, completa, padrao: !!msg?.padrao };
+    sync.listaVezes = (sync.listaVezes || 0) + 1;
+    if (ok && completa) sync.listaCompletaEm = agora;
+    if (status === 401 || status === 403) {
+      sync.pausaAte = new Date(agoraMs + PAUSA_SESSAO_MS).toISOString(); sync.pausaMotivo = 'sessao_mi';
+    } else if (status === 429 || status >= 500) {
+      sync.pausaAte = new Date(agoraMs + (status === 429 ? PAUSA_LIMITE_MS : PAUSA_SERVIDOR_MS)).toISOString(); sync.pausaMotivo = `mi_http_${status}`;
+    } else if (motivo === 'erro_rede') {
+      sync.pausaAte = new Date(agoraMs + PAUSA_SEM_CONEXAO_MS).toISOString(); sync.pausaMotivo = 'sem_conexao';
+    }
+    await chrome.storage.local.set({ [STORAGE_KEYS.sync]: sync });
+  });
+}
+
+// Função pura: varrer agora? Quantas páginas?
+function planoDeVarredura(sync, agoraMs) {
+  if (!podeConsultarAgora(sync, agoraMs)) return null;
+  if (sync.pausaAte && Date.parse(sync.pausaAte) > agoraMs) return null;
+  if (!sync.modeloLista) return null;
+  if (sync.varredura && agoraMs - Date.parse(sync.varredura.em) < VARREDURA_EXPIRA_MS) return null; // uma por vez
+  const completa = !sync.listaCompletaEm || agoraMs - Date.parse(sync.listaCompletaEm) >= COMPLETA_A_CADA_MS;
+  return { completa, paginas: completa ? PAGINAS_COMPLETA : PAGINAS_RAPIDA };
+}
+
+async function rodadaDeLista() {
+  if (!chrome.tabs?.sendMessage) return;
+  const agoraMs = Date.now();
+  const [sync, painel] = await Promise.all([lerSync(), lerChave(STORAGE_KEYS.painel, painelVazio())]);
+  const plano = planoDeVarredura(sync, agoraMs);
+  if (!plano) return;
+  const aba = escolherAba(painel, agoraMs);
+  if (aba == null || Number.isNaN(aba)) return;
+  await emSerie(async () => {
+    const s = await lerSync();
+    s.varredura = { em: new Date(agoraMs).toISOString(), completa: plano.completa };
+    await chrome.storage.local.set({ [STORAGE_KEYS.sync]: s });
+  });
+  await chrome.tabs.sendMessage(aba, { type: 'buscar_lista', paginas: plano.paginas, modelo: sync.modeloLista }).catch(() => {});
+}
+
+// Função pura: o pedido detalhado pode ir ao VERYS? Bloqueia só o achado
+// apenas pela varredura e criado há mais de 12 h.
+function podeEnviarDetalhe(p, payload, agoraMs) {
+  if (!p || p.fonte !== 'lista' || p.naTela) return true;
+  const criado = Date.parse(payload?.createdAt || p.criadoEm || '');
+  return !Number.isFinite(criado) || agoraMs - criado <= IDADE_MAX_SO_LISTA_MS;
+}
+
+async function garantirAlarmeLista() {
+  const existente = await chrome.alarms.get(ALARME_LISTA);
+  if (!existente) chrome.alarms.create(ALARME_LISTA, { periodInMinutes: INTERVALO_LISTA_MINUTOS });
+}
+
+function diagnosticoLista(sync) {
+  const u = sync.listaUltima;
+  if (!u) return [];
+  return [{ rota: 'verys:varredura_lista', forma: `paginas=${u.paginas};pedidos=${u.pedidos};motivo=${u.motivo};completa=${u.completa};modelo=${sync.modeloLista?.padrao ? 'padrao' : sync.modeloLista ? 'aprendido' : 'nenhum'}`,
+    vezes: sync.listaVezes || 0, status: u.status, ultimaEm: u.em }];
+}
+
 async function garantirAlarmeConsulta() {
   const existente = await chrome.alarms.get(ALARME_CONSULTA);
   if (!existente) {
@@ -780,13 +884,20 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARME_CONSULTA) {
     rodadaDeConsulta();
   }
+  if (alarm.name === ALARME_LISTA) {
+    rodadaDeLista();
+  }
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'pedido_observado') {
-    registrarObservado(message.payload)
-      .then(() => registrarDetalhe(message.payload))
-      .then(() => enviarParaIngest(message.payload))
+    lerSync()
+      .then((sync) => {
+        if (!podeEnviarDetalhe(sync.pedidos?.[message.payload?.id], message.payload, Date.now())) return registrarDetalhe(message.payload);
+        return registrarObservado(message.payload)
+          .then(() => registrarDetalhe(message.payload))
+          .then(() => enviarParaIngest(message.payload));
+      })
       .then(() => sendResponse({ ok: true }));
     return true; // resposta assíncrona
   }
@@ -803,6 +914,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message?.type === 'lista_pedidos') {
     registrarLista(message.itens).then(() => { agendarRodada(); sendResponse({ ok: true }); });
+    return true;
+  }
+
+  if (message?.type === 'modelo_lista') {
+    registrarModeloLista(message.modelo).then(() => { setTimeout(rodadaDeLista, 5000); sendResponse({ ok: true }); });
+    return true;
+  }
+
+  if (message?.type === 'lista_resultado') {
+    registrarResultadoLista(message).then(() => { agendarRodada(); sendResponse({ ok: true }); });
     return true;
   }
 
@@ -833,6 +954,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 (async () => {
   await garantirAlarmeSinal();
   await garantirAlarmeConsulta();
+  await garantirAlarmeLista();
   await importarObservados();
   // v1.8.3: sinal logo ao iniciar (não só depois de 2 min) — com outro
   // computador na loja, a decisão de consultor chega em segundos.
