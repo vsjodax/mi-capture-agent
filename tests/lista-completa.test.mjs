@@ -118,12 +118,12 @@ const BASE = 'https://painel.menuintegrado.com.br/panel/franchises/contaficticia
 async function varrer(ph, paginas, modelo = null) {
   ph.postados.length = 0;
   globalThis.__w = ph;
-  ph.mandar({ channel: 'verys-mi-capture', tipo: 'buscar_lista', paginas, modelo });
-  for (let i = 0; i < 40; i++) { await esperar(); ph.rodarTimers(); }
+  ph.mandar({ channel: 'verys-mi-capture', tipo: 'buscar_lista', paginas, ...(Array.isArray(modelo) ? { modelos: modelo } : { modelo }) });
+  for (let i = 0; i < 200; i++) { await esperar(); ph.rodarTimers(); }
   await esperar();
   return { listas: ph.postados.filter((m) => m.tipo === 'lista_pedidos'), resultado: ph.postados.filter((m) => m.tipo === 'lista_resultado').at(-1) };
 }
-const card = (id, st) => `<tr class="order status-${st}"><td><a href="/panel/franchises/contaficticia/orders/${id}">#${id.slice(0, 6)}</a></td><td>Fulano de Tal</td><td>19:05</td></tr>`;
+const card = (id, st, dt) => `<tr class="order status-${st}"><td><a href="/panel/franchises/contaficticia/orders/${id}">#${id.slice(0, 6)}</a></td><td>Fulano de Tal</td><td>${dt ? `<time datetime="${dt}">19:05</time>` : '19:05'}</td></tr>`;
 const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(2, '0')}${String(i).padStart(6, '0')}-1111-4111-8111-111111111111`);
 
 {
@@ -214,6 +214,39 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
   verificar('sessão recusada (401) na primeira loja: para tudo, 1 requisição', ph.chamadas.length === 1 && r2.resultado?.status === 401, { n: ph.chamadas.length, r: r2.resultado });
 }
 
+// ----------------------- v1.10.3: listas independentes e parada pela data -----------------------
+{
+  const R = 'https://painel.menuintegrado.com.br/panel/restaurants';
+  const ph = criarPageHook(); ph.mandar = (m) => ph._post(m);
+  const a = ids(5, 31), b = ids(5, 32), c = ids(4, 33);
+  ph.respostas.set(BASE + '/orders?page=1', { status: 200, texto: [...a, ...b].map((i) => card(i, 'producing')).join('') });
+  ph.respostas.set(BASE + '/orders?page=2', { status: 200, texto: '' });
+  // Lista da loja: 1ª página só com pedidos já achados na lista da conta; 2ª com pedidos novos
+  ph.respostas.set(R + '/hiperchefburger/orders?page=1', { status: 200, texto: a.map((i) => card(i, 'producing')).join('') });
+  ph.respostas.set(R + '/hiperchefburger/orders?page=2', { status: 200, texto: c.map((i) => card(i, 'producing')).join('') });
+  ph.respostas.set(R + '/hiperchefburger/orders?page=3', { status: 200, texto: '' });
+  const r = await varrer(ph, 40, [{ escopo: 'conta:contaficticia', url: BASE + '/orders?page={pagina}', padrao: true }, { escopo: 'loja:hiperchefburger', url: R + '/hiperchefburger/orders?page={pagina}', padrao: true }]);
+  const it = r.listas.flatMap((l) => l.itens);
+  verificar('lista da loja continua mesmo com a 1ª página já achada na conta, e acha os novos', it.length === 14 && c.every((i) => it.some((x) => x.id === i)) && r.resultado.escopos.find((e) => e.escopo === 'loja:hiperchefburger')?.paginas === 3, { n: it.length, e: r.resultado.escopos });
+  verificar('pedido achado nas duas listas sai uma vez só', new Set(it.map((i) => i.id)).size === it.length);
+  // Parada pela data: páginas com pedidos de hoje continuam; página só com pedidos de mais de 24 h para
+  const ph2 = criarPageHook(); ph2.mandar = (m) => ph2._post(m);
+  const hoje = new Date(Date.now() - 3600000).toISOString(), velho = new Date(Date.now() - 30 * 3600000).toISOString();
+  for (let pg = 1; pg <= 3; pg++) ph2.respostas.set(R + '/hiperchefpizza/orders?page=' + pg, { status: 200, texto: ids(25, 40 + pg).map((i) => card(i, 'producing', hoje)).join('') });
+  ph2.respostas.set(R + '/hiperchefpizza/orders?page=4', { status: 200, texto: ids(25, 44).map((i) => card(i, 'delivered', velho)).join('') });
+  for (let pg = 5; pg <= 40; pg++) ph2.respostas.set(R + '/hiperchefpizza/orders?page=' + pg, { status: 200, texto: ids(25, 40 + pg).map((i) => card(i, 'delivered', velho)).join('') });
+  const r2 = await varrer(ph2, 40, [{ escopo: 'loja:hiperchefpizza', url: R + '/hiperchefpizza/orders?page={pagina}', padrao: true }]);
+  const e2 = r2.resultado.escopos[0];
+  verificar('dia cheio: lê todas as páginas de hoje e para na primeira só com pedidos antigos (sem limite fixo de 12)', e2.paginas === 4 && e2.motivo === 'so_antigos' && ph2.chamadas.length === 4, e2);
+  const it2 = r2.listas.flatMap((l) => l.itens);
+  verificar('data do pedido lida do HTML (datetime), sem entrar na assinatura', it2[0]?.criadoEm === hoje && it2.length === 100, it2[0]);
+  // Sem data: vai até página vazia/repetida ou o limite pedido
+  const ph3 = criarPageHook(); ph3.mandar = (m) => ph3._post(m);
+  for (let pg = 1; pg <= 15; pg++) ph3.respostas.set(R + '/hiperchefpizza/orders?page=' + pg, { status: 200, texto: ids(25, 60 + pg).map((i) => card(i, 'producing')).join('') });
+  const r3 = await varrer(ph3, 15, [{ escopo: 'loja:hiperchefpizza', url: R + '/hiperchefpizza/orders?page={pagina}', padrao: true }]);
+  verificar('sem data no HTML: segue até o limite pedido (15), sem parar em 12', r3.resultado.escopos[0].paginas === 15 && r3.resultado.escopos[0].motivo === 'limite_paginas', r3.resultado.escopos[0]);
+}
+
 // ----------------------- service worker -----------------------
 {
   const T0 = Date.parse('2026-12-25T15:00:00.000Z');
@@ -238,7 +271,7 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
   autorizar(); await bg.msg({ type: 'painel_presente', paginaLogin: false });
   await bg.alarme('verys_mi_lista');
   const pedido1 = bg.abasMsgs.filter((m) => m.msg.type === 'buscar_lista').at(-1)?.msg;
-  verificar('primeira varredura é completa (12 páginas) com o endereço guardado', pedido1?.paginas === 12 && pedido1.modelos?.[0]?.url === BASE + '/orders?page={pagina}', pedido1);
+  verificar('primeira varredura é completa (40 páginas, parada pela data) com o endereço guardado', pedido1?.paginas === 40 && pedido1.modelos?.[0]?.url === BASE + '/orders?page={pagina}', pedido1);
   await bg.alarme('verys_mi_lista');
   verificar('uma varredura por vez (a anterior ainda sem resultado)', bg.abasMsgs.filter((m) => m.msg.type === 'buscar_lista').length === 1);
   await bg.msg({ type: 'lista_resultado', paginas: 4, pedidos: 57, status: 200, motivo: 'pagina_vazia', padrao: true });
@@ -248,7 +281,7 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
   await bg.msg({ type: 'lista_resultado', paginas: 2, pedidos: 50, status: 200, motivo: 'limite_paginas', padrao: true });
   bg.avancar(20); autorizar(); await bg.msg({ type: 'painel_presente', paginaLogin: false });
   await bg.alarme('verys_mi_lista');
-  verificar('a cada 20 min volta a completa', bg.abasMsgs.filter((m) => m.msg.type === 'buscar_lista').at(-1)?.msg.paginas === 12);
+  verificar('a cada 20 min volta a completa', bg.abasMsgs.filter((m) => m.msg.type === 'buscar_lista').at(-1)?.msg.paginas === 40);
   await bg.msg({ type: 'lista_resultado', paginas: 1, pedidos: 0, status: 429, motivo: 'http_429', padrao: true });
   verificar('429 na lista pausa a consulta (limite do MI)', bg.dados.verys_mi_sync.pausaMotivo === 'mi_http_429');
   bg.avancar(1); autorizar(); bg.abasMsgs.length = 0; await bg.msg({ type: 'painel_presente', paginaLogin: false });
@@ -264,6 +297,7 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
   await bg.msg({ type: 'pedido_observado', payload: { id, displayId: '1', createdAt: new Date(bg.agora() - 30 * 3600000).toISOString(), merchant: { name: 'x' }, total: { orderAmount: 10 } } });
   await esperar();
   verificar('pedido criado há 30 h achado só pela lista: não vai ao VERYS', bg.enviados.filter((e) => e.id).length === antes);
+  verificar('pedido antigo não enviado fica no alerta (id do MI, sem cliente)', bg.dados.verys_mi_sync.antigosNaoEnviados?.length === 1 && bg.dados.verys_mi_sync.antigosNaoEnviados[0].id === id, bg.dados.verys_mi_sync.antigosNaoEnviados);
   // Recente achado pela lista: vai
   const id2 = '0e0e0e0e-1111-4111-8111-111111111111';
   await bg.msg({ type: 'lista_pedidos', itens: [{ id: id2, assinatura: 'b', incerto: false, fonte: 'lista' }] });
@@ -281,7 +315,9 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
   const sinal = bg.enviados.filter((e) => e.tipo === 'sinal_captura').at(-1);
   const d = sinal?.diagnostico?.rotas?.find((r) => r.rota === 'verys:varredura_lista');
   verificar('sinal leva o resultado da última varredura (sem dado de cliente)', d && /motivo=http_429/.test(d.forma) && d.status === 429, d);
+  const al = sinal?.diagnostico?.rotas?.find((r) => r.rota === 'verys:antigos_nao_enviados');
+  verificar('sinal leva o alerta de antigos não enviados com o id do MI', al && al.forma.includes('qtd=1') && al.forma.includes(id), al);
 }
 
 if (falhou) { console.error('\n=== TESTE FALHOU ==='); process.exit(1); }
-console.log('\n=== LISTA COMPLETA (v1.10.2): TODOS OS PASSOS OK ===');
+console.log('\n=== LISTA COMPLETA (v1.10.3): TODOS OS PASSOS OK ===');

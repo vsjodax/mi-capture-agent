@@ -750,7 +750,11 @@ async function importarObservados() {
 const ALARME_LISTA = 'verys_mi_lista';
 const INTERVALO_LISTA_MINUTOS = 3;
 const PAGINAS_RAPIDA = 2;
-const PAGINAS_COMPLETA = 12;
+// Completa (v1.10.3): até 40 páginas por lista; a parada real é a data dos
+// pedidos (página só com pedidos de mais de 24 h), página vazia ou repetida.
+const PAGINAS_COMPLETA = 40;
+const JANELA_ALERTA_ANTIGOS_MS = 72 * 60 * 60 * 1000;
+const MAX_ALERTA_ANTIGOS = 100;
 const COMPLETA_A_CADA_MS = 20 * 60 * 1000;
 const IDADE_MAX_SO_LISTA_MS = 12 * 60 * 60 * 1000;
 const VARREDURA_EXPIRA_MS = 2 * 60 * 1000;
@@ -782,7 +786,7 @@ async function registrarResultadoLista(msg) {
     const status = Number(msg?.status) || 0;
     const motivo = typeof msg?.motivo === 'string' ? msg.motivo.slice(0, 40) : 'desconhecido';
     const completa = !!sync.varredura?.completa;
-    const ok = ['pagina_vazia', 'pagina_repetida', 'limite_paginas', 'fim'].includes(motivo);
+    const ok = ['pagina_vazia', 'pagina_repetida', 'limite_paginas', 'so_antigos', 'fim'].includes(motivo);
     sync.varredura = null;
     const escopos = Array.isArray(msg?.escopos) ? msg.escopos.slice(0, 10).map((e) => ({ escopo: typeof e?.escopo === 'string' ? e.escopo.slice(0, 70) : null, paginas: Number(e?.paginas) || 0, achados: Number(e?.achados) || 0, status: Number(e?.status) || 0, motivo: typeof e?.motivo === 'string' ? e.motivo.slice(0, 30) : null })) : [];
     sync.listaUltima = { em: agora, paginas: Number(msg?.paginas) || 0, pedidos: Number(msg?.pedidos) || 0, status, motivo, ok, completa, padrao: !!msg?.padrao, escopos };
@@ -834,6 +838,22 @@ function podeEnviarDetalhe(p, payload, agoraMs) {
   return !Number.isFinite(criado) || agoraMs - criado <= IDADE_MAX_SO_LISTA_MS;
 }
 
+// Alerta (v1.10.3): pedido antigo achado só pela varredura e não enviado ao
+// VERYS fica listado (código e data, sem cliente) e vai no sinal, para a
+// equipe conferir se é uma perda real a conciliar.
+async function registrarAntigoNaoEnviado(payload) {
+  if (!payload || !idValido(payload.id)) return;
+  await emSerie(async () => {
+    const sync = await lerSync();
+    const agoraMs = Date.now();
+    const lista = (sync.antigosNaoEnviados || []).filter((a) => a.id !== payload.id && agoraMs - Date.parse(a.em) <= JANELA_ALERTA_ANTIGOS_MS);
+    lista.push({ id: payload.id, codigo: payload.displayId != null ? String(payload.displayId).slice(0, 32) : null, criadoEm: typeof payload.createdAt === 'string' ? payload.createdAt.slice(0, 40) : null,
+      marca: marcaDoPayload(payload), cancelado: payload.cancelled === true, em: new Date(agoraMs).toISOString() });
+    sync.antigosNaoEnviados = lista.slice(-MAX_ALERTA_ANTIGOS);
+    await chrome.storage.local.set({ [STORAGE_KEYS.sync]: sync });
+  });
+}
+
 async function garantirAlarmeLista() {
   const existente = await chrome.alarms.get(ALARME_LISTA);
   if (!existente) chrome.alarms.create(ALARME_LISTA, { periodInMinutes: INTERVALO_LISTA_MINUTOS });
@@ -843,8 +863,11 @@ function diagnosticoLista(sync) {
   const u = sync.listaUltima;
   if (!u) return [];
   const por = (u.escopos || []).map((e) => `${e.escopo}:${e.achados}/${e.paginas}p/${e.motivo}`).join(',');
+  const antigos = (sync.antigosNaoEnviados || []).filter((a) => !a.cancelado);
   return [{ rota: 'verys:varredura_lista', forma: `paginas=${u.paginas};pedidos=${u.pedidos};motivo=${u.motivo};completa=${u.completa};enderecos=${Object.keys(sync.modelosLista || {}).length};${por}`.slice(0, 600),
-    vezes: sync.listaVezes || 0, status: u.status, ultimaEm: u.em }];
+    vezes: sync.listaVezes || 0, status: u.status, ultimaEm: u.em },
+    ...(antigos.length ? [{ rota: 'verys:antigos_nao_enviados', forma: `qtd=${antigos.length};${antigos.slice(-40).map((a) => a.id).join(',')}`.slice(0, 1600),
+      vezes: antigos.length, status: 0, ultimaEm: antigos.at(-1).em }] : [])];
 }
 
 async function garantirAlarmeConsulta() {
@@ -900,7 +923,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === 'pedido_observado') {
     lerSync()
       .then((sync) => {
-        if (!podeEnviarDetalhe(sync.pedidos?.[message.payload?.id], message.payload, Date.now())) return registrarDetalhe(message.payload);
+        if (!podeEnviarDetalhe(sync.pedidos?.[message.payload?.id], message.payload, Date.now())) {
+          return registrarAntigoNaoEnviado(message.payload).then(() => registrarDetalhe(message.payload));
+        }
         return registrarObservado(message.payload)
           .then(() => registrarDetalhe(message.payload))
           .then(() => enviarParaIngest(message.payload));

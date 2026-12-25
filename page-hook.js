@@ -655,9 +655,12 @@
       const de = Math.max(i === 0 ? 0 : blocos[i - 1].fim, b.ini - 1500);
       const ate = Math.min(i === blocos.length - 1 ? html.length : blocos[i + 1].ini, b.fim + 1500);
       // Sem horários (o relógio do card muda sozinho). Só o hash sai daqui.
-      const trecho = html.slice(de, ate).replace(/\d{1,2}:\d{2}(:\d{2})?/g, '');
+      const bruto = html.slice(de, ate);
+      // Data do card (v1.10.3): atributo datetime="…" ISO, quando o MI manda.
+      const dt = bruto.match(/\sdatetime\s*=\s*["'](\d{4}-\d{2}-\d{2}T[^"']{4,30})["']/i);
+      const trecho = bruto.replace(/\sdatetime\s*=\s*["'][^"']*["']/gi, '').replace(/\d{1,2}:\d{2}(:\d{2})?/g, '');
       const anterior = itens.get(b.id);
-      itens.set(b.id, { id: b.id, codigo: null, marca: null, assinatura: hashTexto((anterior ? anterior.assinatura : '') + trecho), criadoEm: null, incerto: true });
+      itens.set(b.id, { id: b.id, codigo: null, marca: null, assinatura: hashTexto((anterior ? anterior.assinatura : '') + trecho), criadoEm: anterior?.criadoEm || (dt && !Number.isNaN(Date.parse(dt[1])) ? dt[1].slice(0, 40) : null), incerto: true });
     });
     return [...itens.values()];
   }
@@ -1070,8 +1073,15 @@
   let varrendo = false;
 
   // Varre UM endereço até página vazia/repetida, erro ou limite.
-  async function varrerUm(modelo, maxPaginas, vistos) {
-    let pagina = 1; let status = 0; let motivo = 'fim'; let achados = 0;
+  // Parada (v1.10.3), por lista e independente das outras: página vazia,
+  // página igual a uma já lida NESTA lista (o MI ignorou o número), página só
+  // com pedidos mais antigos que a janela (quando o MI informa a data) ou o
+  // limite. Pedido já achado em outra lista não é reenviado, mas não para a
+  // leitura desta.
+  const JANELA_DATA_MS = 24 * 60 * 60 * 1000;
+  async function varrerUm(modelo, maxPaginas, vistos, limiteDataMs) {
+    let pagina = 1; let status = 0; let achados = 0;
+    const desta = new Set();
     for (; pagina <= maxPaginas; pagina++) {
       const url = modelo.url.split('{pagina}').join(String(pagina));
       if (!ehDoMenuIntegrado(url)) return { pagina, status, motivo: 'endereco_invalido', achados };
@@ -1093,11 +1103,15 @@
       const itens = itensDaPagina(texto);
       const novos = itens.filter((i) => !vistos.has(i.id));
       if (itens.length === 0) return { pagina, status, motivo: 'pagina_vazia', achados };
-      // Nada novo: página repetida (o MI ignorou o número) ou já vista por outra loja.
-      if (novos.length === 0) return { pagina, status, motivo: 'pagina_repetida', achados };
-      for (const i of novos) vistos.add(i.id);
-      achados += novos.length;
-      window.postMessage({ channel: CHANNEL, tipo: 'lista_pedidos', itens: novos }, '*');
+      if (itens.every((i) => desta.has(i.id))) return { pagina, status, motivo: 'pagina_repetida', achados };
+      for (const i of itens) desta.add(i.id);
+      if (novos.length > 0) {
+        for (const i of novos) vistos.add(i.id);
+        achados += novos.length;
+        window.postMessage({ channel: CHANNEL, tipo: 'lista_pedidos', itens: novos }, '*');
+      }
+      const datas = itens.map((i) => Date.parse(i.criadoEm || '')).filter((t) => Number.isFinite(t));
+      if (datas.length === itens.length && datas.every((t) => t < limiteDataMs)) return { pagina, status, motivo: 'so_antigos', achados };
     }
     return { pagina: maxPaginas, status, motivo: 'limite_paginas', achados };
   }
@@ -1115,11 +1129,11 @@
       for (const [k, m] of modelosLista) if (!todos.has(k) || (todos.get(k).padrao && !m.padrao)) todos.set(k, m);
       if (todos.size === 0) { pior = { status: 0, motivo: 'sem_modelo' }; return; }
       for (const m of todos.values()) {
-        const r = await varrerUm(m, maxPaginas, vistos);
+        const r = await varrerUm(m, maxPaginas, vistos, Date.now() - JANELA_DATA_MS);
         escopos.push({ escopo: m.escopo || null, paginas: r.pagina, achados: r.achados, status: r.status, motivo: r.motivo, padrao: !!m.padrao });
         const geral = r.status === 401 || r.status === 403 || r.status === 429 || r.status >= 500 || r.motivo === 'erro_rede';
         if (geral) { pior = r; break; } // sessão, limite ou rede: para tudo
-        if (!['pagina_vazia', 'pagina_repetida', 'limite_paginas', 'fim'].includes(r.motivo)) pior = r;
+        if (!['pagina_vazia', 'pagina_repetida', 'limite_paginas', 'so_antigos', 'fim'].includes(r.motivo)) pior = r;
       }
     } finally {
       varrendo = false;
@@ -1132,7 +1146,7 @@
     try {
       if (event.source !== window || !event.data || event.data.channel !== CHANNEL) return;
       if (event.data.tipo !== 'buscar_lista') return;
-      const max = Math.max(1, Math.min(Number(event.data.paginas) || 1, 20));
+      const max = Math.max(1, Math.min(Number(event.data.paginas) || 1, 40));
       varrerLista(max, event.data.modelos || (event.data.modelo ? [event.data.modelo] : []));
     } catch {
       // Idem.
