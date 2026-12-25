@@ -148,7 +148,7 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
   ph.chamadas.length = 0;
   r = await varrer(ph, 12);
   const todos = r.listas.flatMap((l) => l.itens);
-  verificar('varredura: 3 páginas com pedidos + 1 vazia, depois para', ph.chamadas.length === 4 && r.resultado?.motivo === 'pagina_vazia' && r.resultado.pedidos === 57, { n: ph.chamadas.length, r: r.resultado });
+  verificar('varredura: 3 páginas com pedidos + 1 vazia, depois para', ph.chamadas.length === 4 && r.resultado?.escopos?.[0]?.motivo === 'pagina_vazia' && r.resultado.pedidos === 57, { n: ph.chamadas.length, r: r.resultado });
   verificar('varredura: todos os 57 pedidos, confirmados (não incertos), fonte lista', todos.length === 57 && todos.every((i) => i.incerto === false && i.fonte === 'lista'));
   verificar('varredura: só GET com a sessão do navegador', ph.chamadas.every((c) => c.opcoes.method === 'GET' && c.opcoes.credentials === 'include'));
   verificar('varredura: nenhum dado de cliente nas mensagens', !JSON.stringify(r.listas).includes('Fulano de Tal'));
@@ -157,7 +157,7 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
   const ph2 = criarPageHook(); ph2.mandar = (m) => ph2._post(m);
   for (let i = 1; i <= 12; i++) ph2.respostas.set(BASE + `/orders?page=${i}`, { status: 200, texto: p1.map((x) => card(x, 'producing')).join('') });
   r = await varrer(ph2, 12, { url: BASE + '/orders?page={pagina}', padrao: true });
-  verificar('página repetida (MI ignorou a paginação): para na 2ª, sem repetir pedidos', ph2.chamadas.length === 2 && r.resultado?.motivo === 'pagina_repetida' && r.listas.flatMap((l) => l.itens).length === 25, { n: ph2.chamadas.length, r: r.resultado });
+  verificar('página repetida (MI ignorou a paginação): para na 2ª, sem repetir pedidos', ph2.chamadas.length === 2 && r.resultado?.escopos?.[0]?.motivo === 'pagina_repetida' && r.listas.flatMap((l) => l.itens).length === 25, { n: ph2.chamadas.length, r: r.resultado });
 
   // 5. Limite do MI (429) e sessão (401): para na hora e informa
   const ph3 = criarPageHook(); ph3.mandar = (m) => ph3._post(m);
@@ -168,7 +168,7 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
   const ph4 = criarPageHook(); ph4.mandar = (m) => ph4._post(m);
   for (let i = 1; i <= 5; i++) ph4.respostas.set(BASE + `/orders?page=${i}`, { status: 200, texto: ids(3, 10 + i).map((x) => card(x, 'producing')).join('') });
   r = await varrer(ph4, 2, { url: BASE + '/orders?page={pagina}', padrao: true });
-  verificar('respeita o limite de páginas pedido', ph4.chamadas.length === 2 && r.resultado?.motivo === 'limite_paginas', { n: ph4.chamadas.length, r: r.resultado });
+  verificar('respeita o limite de páginas pedido', ph4.chamadas.length === 2 && r.resultado?.escopos?.[0]?.motivo === 'limite_paginas', { n: ph4.chamadas.length, r: r.resultado });
   // 7. Endereço fora do MI é recusado
   const ph5 = criarPageHook(); ph5.mandar = (m) => ph5._post(m);
   r = await varrer(ph5, 3, { url: 'https://evil.example.com/orders?page={pagina}' });
@@ -185,6 +185,33 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
   r = await varrer(ph6, 12);
   const itJ = r.listas.flatMap((l) => l.itens);
   verificar('lista JSON: pedidos com data de recebimento, sem nome do cliente', itJ.length === 2 && itJ[0].criadoEm === '2026-12-24T22:00:00.000Z' && !JSON.stringify(itJ).includes('Fulano'), itJ);
+}
+
+// ----------------------- v1.10.1: um endereço por loja, varredura de todas -----------------------
+{
+  const ph = criarPageHook(); ph.mandar = (m) => ph._post(m);
+  const R = 'https://painel.menuintegrado.com.br/panel/restaurants';
+  for (const [rota, st] of [['/hiperchefburger/orders/' + UUID + '.json', 200], ['/hiperchefpizza/stories', 200]]) { ph.respostas.set(R + rota, { status: st, texto: '[]' }); await ph.painelPede(R + rota, { method: 'GET' }); }
+  ph.respostas.set('https://painel.menuintegrado.com.br/internal/pos/hiperchefchicken/payment_methods', { status: 200, texto: '{}' });
+  await ph.painelPede('https://painel.menuintegrado.com.br/internal/pos/hiperchefchicken/payment_methods', { method: 'GET' });
+  const modelos = ph.postadosTodos.filter((m) => m.tipo === 'modelo_lista').map((m) => m.modelo);
+  verificar('rotas de cada loja ensinam um endereço por loja (Burger, Pizza, Frango)', ['hiperchefburger', 'hiperchefpizza', 'hiperchefchicken'].every((l) => modelos.some((m) => m.escopo === 'loja:' + l && m.url === R + '/' + l + '/orders?page={pagina}' && m.padrao)), modelos);
+  const b = ids(4, 21), pz = ids(3, 22), comum = b[0];
+  ph.respostas.set(R + '/hiperchefburger/orders?page=1', { status: 200, texto: b.map((i) => card(i, 'producing')).join('') });
+  ph.respostas.set(R + '/hiperchefburger/orders?page=2', { status: 200, texto: '' });
+  ph.respostas.set(R + '/hiperchefpizza/orders?page=1', { status: 200, texto: [...pz, comum].map((i) => card(i, 'producing')).join('') });
+  ph.respostas.set(R + '/hiperchefpizza/orders?page=2', { status: 200, texto: '' });
+  ph.respostas.set(R + '/hiperchefchicken/orders?page=1', { status: 200, texto: '' });
+  ph.chamadas.length = 0;
+  const r = await varrer(ph, 12);
+  const it = r.listas.flatMap((l) => l.itens);
+  verificar('varredura passa pelas 3 lojas e junta tudo sem repetir pedido', it.length === 7 && new Set(it.map((i) => i.id)).size === 7 && r.resultado?.pedidos === 7 && r.resultado.escopos?.length === 3, { it: it.length, r: r.resultado });
+  verificar('resultado por loja (achados e motivo de parada)', r.resultado.escopos.find((e) => e.escopo === 'loja:hiperchefburger')?.achados === 4 && r.resultado.escopos.find((e) => e.escopo === 'loja:hiperchefchicken')?.motivo === 'pagina_vazia', r.resultado.escopos);
+  // 401 numa loja para a varredura inteira
+  ph.respostas.set(R + '/hiperchefburger/orders?page=1', { status: 401, texto: '' });
+  ph.chamadas.length = 0;
+  const r2 = await varrer(ph, 12);
+  verificar('sessão recusada (401) na primeira loja: para tudo, 1 requisição', ph.chamadas.length === 1 && r2.resultado?.status === 401, { n: ph.chamadas.length, r: r2.resultado });
 }
 
 // ----------------------- service worker -----------------------
@@ -204,7 +231,7 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
   autorizar(); await bg.msg({ type: 'painel_presente', paginaLogin: false });
   await bg.alarme('verys_mi_lista');
   const pedido1 = bg.abasMsgs.filter((m) => m.msg.type === 'buscar_lista').at(-1)?.msg;
-  verificar('primeira varredura é completa (12 páginas) com o endereço guardado', pedido1?.paginas === 12 && pedido1.modelo?.url === BASE + '/orders?page={pagina}', pedido1);
+  verificar('primeira varredura é completa (12 páginas) com o endereço guardado', pedido1?.paginas === 12 && pedido1.modelos?.[0]?.url === BASE + '/orders?page={pagina}', pedido1);
   await bg.alarme('verys_mi_lista');
   verificar('uma varredura por vez (a anterior ainda sem resultado)', bg.abasMsgs.filter((m) => m.msg.type === 'buscar_lista').length === 1);
   await bg.msg({ type: 'lista_resultado', paginas: 4, pedidos: 57, status: 200, motivo: 'pagina_vazia', padrao: true });
@@ -250,4 +277,4 @@ const ids = (n, p) => Array.from({ length: n }, (_, i) => `${String(p).padStart(
 }
 
 if (falhou) { console.error('\n=== TESTE FALHOU ==='); process.exit(1); }
-console.log('\n=== LISTA COMPLETA (v1.10.0): TODOS OS PASSOS OK ===');
+console.log('\n=== LISTA COMPLETA (v1.10.1): TODOS OS PASSOS OK ===');

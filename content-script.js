@@ -48,8 +48,8 @@
       return;
     }
     if (event.data.tipo === 'lista_resultado') {
-      const { paginas, pedidos, status, motivo, padrao } = event.data;
-      repassar({ type: 'lista_resultado', paginas, pedidos, status, motivo, padrao });
+      const { paginas, pedidos, status, motivo, padrao, escopos } = event.data;
+      repassar({ type: 'lista_resultado', paginas, pedidos, status, motivo, padrao, escopos });
       return;
     }
     // Mensagens que este próprio script manda ao page-hook — não são pedido.
@@ -64,7 +64,7 @@
   try {
     chrome.runtime.onMessage.addListener((mensagem, _remetente, responder) => {
       if (mensagem?.type === 'buscar_lista') {
-        window.postMessage({ channel: CHANNEL, tipo: 'buscar_lista', paginas: mensagem.paginas, modelo: mensagem.modelo ?? null }, '*');
+        window.postMessage({ channel: CHANNEL, tipo: 'buscar_lista', paginas: mensagem.paginas, modelos: mensagem.modelos ?? [] }, '*');
         responder({ aceito: true });
         return false;
       }

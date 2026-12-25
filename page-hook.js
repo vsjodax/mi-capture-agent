@@ -1003,14 +1003,25 @@
   //     (diagnóstico de 28/11/2026), com a conta das rotas operacionais.
   // Só leitura (GET, sessão do próprio painel); nada é enviado a terceiros.
   const ROTA_LISTA = /^\/panel\/(franchises|restaurants)\/([a-z0-9][a-z0-9_-]{1,60})\/orders(\.json)?$/i;
-  let modeloLista = null; // { url: '...{pagina}...', padrao: bool }
-  let modeloListaPadraoEnviado = false;
+  // Um endereço por escopo (v1.10.1): cada LOJA vista no painel
+  // (/panel/restaurants/<loja>/… ou /internal/pos/<loja>/…) e a CONTA
+  // (/panel/franchises/<conta>/orders/…). Aprendido de lista real > padrão.
+  const modelosLista = new Map(); // escopo -> { url: '...{pagina}...', padrao, escopo }
 
   function modeloListaDaUrl(href) {
     const u = new URL(href);
-    if (!ROTA_LISTA.test(u.pathname)) return null;
+    const m = u.pathname.match(ROTA_LISTA);
+    if (!m) return null;
     u.searchParams.set('page', '__PAGINA__');
-    return u.href.replace('__PAGINA__', '{pagina}');
+    return { escopo: `${m[1].toLowerCase() === 'franchises' ? 'conta' : 'loja'}:${m[2].toLowerCase()}`, url: u.href.replace('__PAGINA__', '{pagina}') };
+  }
+
+  function guardarModeloLista(escopo, url, padrao) {
+    const atual = modelosLista.get(escopo);
+    if (atual && (atual.url === url || (padrao && !atual.padrao))) return;
+    const modelo = { escopo, url, padrao };
+    modelosLista.set(escopo, modelo);
+    window.postMessage({ channel: CHANNEL, tipo: 'modelo_lista', modelo }, '*');
   }
 
   function aprenderModeloLista(url) {
@@ -1019,22 +1030,11 @@
       const u = new URL(url, base);
       if (!ehDoMenuIntegrado(u.href)) return;
       const lista = modeloListaDaUrl(u.href);
-      if (lista) {
-        // Lista da CONTA (todas as lojas) prevalece sobre a de uma loja só.
-        const daConta = /\/panel\/franchises\//i.test(lista);
-        if (modeloLista && !modeloLista.padrao && !daConta && /\/panel\/franchises\//i.test(modeloLista.url)) return;
-        if (modeloLista && modeloLista.url === lista) return;
-        modeloLista = { url: lista, padrao: false };
-        window.postMessage({ channel: CHANNEL, tipo: 'modelo_lista', modelo: modeloLista }, '*');
-        return;
-      }
-      // Conta operacional: a das rotas de despacho/pedidos (não a de relatórios).
-      const m = u.pathname.match(/^\/panel\/franchises\/([a-z0-9][a-z0-9_-]{1,60})\/orders\//i);
-      if (m && !modeloLista && !modeloListaPadraoEnviado) {
-        modeloListaPadraoEnviado = true;
-        modeloLista = { url: `${u.origin}/panel/franchises/${m[1]}/orders?page={pagina}`, padrao: true };
-        window.postMessage({ channel: CHANNEL, tipo: 'modelo_lista', modelo: modeloLista }, '*');
-      }
+      if (lista) { guardarModeloLista(lista.escopo, lista.url, false); return; }
+      const loja = u.pathname.match(/^\/(?:panel\/restaurants|internal\/pos)\/([a-z0-9][a-z0-9_-]{1,60})(\/|$)/i);
+      if (loja) { guardarModeloLista(`loja:${loja[1].toLowerCase()}`, `${u.origin}/panel/restaurants/${loja[1].toLowerCase()}/orders?page={pagina}`, true); return; }
+      const conta = u.pathname.match(/^\/panel\/franchises\/([a-z0-9][a-z0-9_-]{1,60})\/orders\//i);
+      if (conta) guardarModeloLista(`conta:${conta[1].toLowerCase()}`, `${u.origin}/panel/franchises/${conta[1].toLowerCase()}/orders?page={pagina}`, true);
     } catch {
       // Nunca interfere no painel.
     }
@@ -1065,47 +1065,62 @@
   const ESPACO_ENTRE_PAGINAS_MS = 2500;
   let varrendo = false;
 
-  async function varrerLista(maxPaginas, modeloGuardado) {
+  // Varre UM endereço até página vazia/repetida, erro ou limite.
+  async function varrerUm(modelo, maxPaginas, vistos) {
+    let pagina = 1; let status = 0; let motivo = 'fim'; let achados = 0;
+    for (; pagina <= maxPaginas; pagina++) {
+      const url = modelo.url.split('{pagina}').join(String(pagina));
+      if (!ehDoMenuIntegrado(url)) return { pagina, status, motivo: 'endereco_invalido', achados };
+      await new Promise((r) => setTimeout(r, ESPACO_ENTRE_PAGINAS_MS));
+      let texto = '';
+      try {
+        const resposta = await fetchOriginal.call(window, url, {
+          method: 'GET', credentials: 'include',
+          headers: { Accept: 'application/json, text/html, */*', ...(cabecalhosDoPainel.get(new URL(url).origin) || {}) },
+        });
+        status = resposta.status;
+        registrarRespostaPainel(url, status, resposta.redirected ? resposta.url : null);
+        texto = await resposta.text();
+        registrarEstrutura(url, status, texto);
+      } catch {
+        return { pagina, status, motivo: 'erro_rede', achados };
+      }
+      if (status < 200 || status > 299) return { pagina, status, motivo: `http_${status}`, achados };
+      const itens = itensDaPagina(texto);
+      const novos = itens.filter((i) => !vistos.has(i.id));
+      if (itens.length === 0) return { pagina, status, motivo: 'pagina_vazia', achados };
+      // Nada novo: página repetida (o MI ignorou o número) ou já vista por outra loja.
+      if (novos.length === 0) return { pagina, status, motivo: 'pagina_repetida', achados };
+      for (const i of novos) vistos.add(i.id);
+      achados += novos.length;
+      window.postMessage({ channel: CHANNEL, tipo: 'lista_pedidos', itens: novos }, '*');
+    }
+    return { pagina: maxPaginas, status, motivo: 'limite_paginas', achados };
+  }
+
+  // Varre todos os endereços conhecidos (lojas e conta), um de cada vez.
+  async function varrerLista(maxPaginas, modelosGuardados) {
     if (varrendo) return;
     varrendo = true;
     const vistos = new Set();
-    let pagina = 1;
-    let motivo = 'fim';
-    let status = 0;
+    const escopos = [];
+    let pior = null;
     try {
-      const modelo = modeloLista || modeloGuardado;
-      if (!modelo || typeof modelo.url !== 'string' || !modelo.url.includes('{pagina}')) { motivo = 'sem_modelo'; return; }
-      for (; pagina <= maxPaginas; pagina++) {
-        const url = modelo.url.split('{pagina}').join(String(pagina));
-        if (!ehDoMenuIntegrado(url)) { motivo = 'endereco_invalido'; break; }
-        if (pagina > 1) await new Promise((r) => setTimeout(r, ESPACO_ENTRE_PAGINAS_MS));
-        let texto = '';
-        try {
-          const resposta = await fetchOriginal.call(window, url, {
-            method: 'GET', credentials: 'include',
-            headers: { Accept: 'application/json, text/html, */*', ...(cabecalhosDoPainel.get(new URL(url).origin) || {}) },
-          });
-          status = resposta.status;
-          registrarRespostaPainel(url, status, resposta.redirected ? resposta.url : null);
-          texto = await resposta.text();
-          registrarEstrutura(url, status, texto);
-        } catch {
-          motivo = 'erro_rede';
-          break;
-        }
-        if (status < 200 || status > 299) { motivo = `http_${status}`; break; }
-        const itens = itensDaPagina(texto);
-        const novos = itens.filter((i) => !vistos.has(i.id));
-        // Página vazia, ou repetida (o MI ignorou o número da página): acabou.
-        if (novos.length === 0) { motivo = itens.length === 0 ? 'pagina_vazia' : 'pagina_repetida'; break; }
-        for (const i of novos) vistos.add(i.id);
-        window.postMessage({ channel: CHANNEL, tipo: 'lista_pedidos', itens: novos }, '*');
+      const todos = new Map();
+      for (const m of [].concat(modelosGuardados || [])) if (m && typeof m.url === 'string' && m.url.includes('{pagina}')) todos.set(m.escopo || m.url, m);
+      for (const [k, m] of modelosLista) if (!todos.has(k) || (todos.get(k).padrao && !m.padrao)) todos.set(k, m);
+      if (todos.size === 0) { pior = { status: 0, motivo: 'sem_modelo' }; return; }
+      for (const m of todos.values()) {
+        const r = await varrerUm(m, maxPaginas, vistos);
+        escopos.push({ escopo: m.escopo || null, paginas: r.pagina, achados: r.achados, status: r.status, motivo: r.motivo, padrao: !!m.padrao });
+        const geral = r.status === 401 || r.status === 403 || r.status === 429 || r.status >= 500 || r.motivo === 'erro_rede';
+        if (geral) { pior = r; break; } // sessão, limite ou rede: para tudo
+        if (!['pagina_vazia', 'pagina_repetida', 'limite_paginas', 'fim'].includes(r.motivo)) pior = r;
       }
-      if (pagina > maxPaginas) motivo = 'limite_paginas';
     } finally {
       varrendo = false;
-      window.postMessage({ channel: CHANNEL, tipo: 'lista_resultado', paginas: Math.min(pagina, maxPaginas), pedidos: vistos.size, status, motivo,
-        padrao: !!(modeloLista || modeloGuardado || {}).padrao }, '*');
+      window.postMessage({ channel: CHANNEL, tipo: 'lista_resultado', paginas: escopos.reduce((t, e) => t + e.paginas, 0), pedidos: vistos.size,
+        status: pior ? pior.status : 0, motivo: pior ? pior.motivo : 'fim', padrao: escopos.some((e) => e.padrao), escopos }, '*');
     }
   }
 
@@ -1114,7 +1129,7 @@
       if (event.source !== window || !event.data || event.data.channel !== CHANNEL) return;
       if (event.data.tipo !== 'buscar_lista') return;
       const max = Math.max(1, Math.min(Number(event.data.paginas) || 1, 20));
-      varrerLista(max, event.data.modelo || null);
+      varrerLista(max, event.data.modelos || (event.data.modelo ? [event.data.modelo] : []));
     } catch {
       // Idem.
     }

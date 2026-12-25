@@ -9,7 +9,7 @@ para alimentar CRM/RFM/relatórios de recuperação.
 
 A captura não depende mais da tela aberta no Menu Integrado. O computador consultor varre sozinho a lista de pedidos da conta (todas as lojas): a cada 3 min as 2 primeiras páginas e a cada 20 min até 12 páginas. Cada pedido novo ou com situação diferente entra na fila de detalhes, no mesmo limite de 6 consultas por minuto, com pausa automática em 401/403 (sessão), 429 (limite) e 5xx.
 
-- Endereço da lista: aprendido quando o painel carrega a lista de pedidos (inclusive a página aberta pelo operador); antes disso, o padrão `/panel/franchises/<conta>/orders?page=N`.
+- Endereço da lista: um por loja vista no painel (`/panel/restaurants/<loja>/orders?page=N`) e o da conta (`/panel/franchises/<conta>/orders?page=N`); uma lista real carregada pelo painel (inclusive a página aberta pelo operador) substitui o padrão. A varredura passa por todas as lojas e junta os pedidos sem repetir (v1.10.1).
 - Pedido achado só pela varredura e criado há mais de 12 h não é enviado ao VERYS (nunca cria pedido em turno ou caixa fechado). Pedido visto na tela segue como sempre.
 - O resultado da última varredura vai no sinal ao VERYS (rota `verys:varredura_lista`), sem dado de cliente.
 - Configuração e chave da v1.8.x continuam valendo: atualize extraindo o pacote na MESMA pasta e recarregando.

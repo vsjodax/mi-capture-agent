@@ -761,11 +761,15 @@ async function registrarModeloLista(modelo) {
   try { u = new URL(modelo.url.split('{pagina}').join('1')); } catch { return; }
   const host = u.hostname;
   if (!(host === 'menuintegrado.com.br' || host.endsWith('.menuintegrado.com.br'))) return;
+  const escopo = typeof modelo.escopo === 'string' && /^(loja|conta):[a-z0-9_-]{2,61}$/.test(modelo.escopo) ? modelo.escopo : 'geral';
   await emSerie(async () => {
     const sync = await lerSync();
-    // Padrão nunca substitui um endereço aprendido de uma lista real.
-    if (modelo.padrao && sync.modeloLista && !sync.modeloLista.padrao) return;
-    sync.modeloLista = { url: modelo.url.slice(0, 400), padrao: !!modelo.padrao, aprendidoEm: new Date().toISOString() };
+    const modelos = sync.modelosLista || {};
+    // Padrão nunca substitui um endereço aprendido de uma lista real. Até 10 escopos.
+    if (modelo.padrao && modelos[escopo] && !modelos[escopo].padrao) return;
+    if (!modelos[escopo] && Object.keys(modelos).length >= 10) return;
+    modelos[escopo] = { escopo, url: modelo.url.slice(0, 400), padrao: !!modelo.padrao, aprendidoEm: new Date().toISOString() };
+    sync.modelosLista = modelos;
     await chrome.storage.local.set({ [STORAGE_KEYS.sync]: sync });
   });
 }
@@ -780,7 +784,8 @@ async function registrarResultadoLista(msg) {
     const completa = !!sync.varredura?.completa;
     const ok = ['pagina_vazia', 'pagina_repetida', 'limite_paginas', 'fim'].includes(motivo);
     sync.varredura = null;
-    sync.listaUltima = { em: agora, paginas: Number(msg?.paginas) || 0, pedidos: Number(msg?.pedidos) || 0, status, motivo, ok, completa, padrao: !!msg?.padrao };
+    const escopos = Array.isArray(msg?.escopos) ? msg.escopos.slice(0, 10).map((e) => ({ escopo: typeof e?.escopo === 'string' ? e.escopo.slice(0, 70) : null, paginas: Number(e?.paginas) || 0, achados: Number(e?.achados) || 0, status: Number(e?.status) || 0, motivo: typeof e?.motivo === 'string' ? e.motivo.slice(0, 30) : null })) : [];
+    sync.listaUltima = { em: agora, paginas: Number(msg?.paginas) || 0, pedidos: Number(msg?.pedidos) || 0, status, motivo, ok, completa, padrao: !!msg?.padrao, escopos };
     sync.listaVezes = (sync.listaVezes || 0) + 1;
     if (ok && completa) sync.listaCompletaEm = agora;
     if (status === 401 || status === 403) {
@@ -798,7 +803,7 @@ async function registrarResultadoLista(msg) {
 function planoDeVarredura(sync, agoraMs) {
   if (!podeConsultarAgora(sync, agoraMs)) return null;
   if (sync.pausaAte && Date.parse(sync.pausaAte) > agoraMs) return null;
-  if (!sync.modeloLista) return null;
+  if (!sync.modelosLista || Object.keys(sync.modelosLista).length === 0) return null;
   if (sync.varredura && agoraMs - Date.parse(sync.varredura.em) < VARREDURA_EXPIRA_MS) return null; // uma por vez
   const completa = !sync.listaCompletaEm || agoraMs - Date.parse(sync.listaCompletaEm) >= COMPLETA_A_CADA_MS;
   return { completa, paginas: completa ? PAGINAS_COMPLETA : PAGINAS_RAPIDA };
@@ -817,7 +822,7 @@ async function rodadaDeLista() {
     s.varredura = { em: new Date(agoraMs).toISOString(), completa: plano.completa };
     await chrome.storage.local.set({ [STORAGE_KEYS.sync]: s });
   });
-  await chrome.tabs.sendMessage(aba, { type: 'buscar_lista', paginas: plano.paginas, modelo: sync.modeloLista }).catch(() => {});
+  await chrome.tabs.sendMessage(aba, { type: 'buscar_lista', paginas: plano.paginas, modelos: Object.values(sync.modelosLista) }).catch(() => {});
 }
 
 // Função pura: o pedido detalhado pode ir ao VERYS? Bloqueia só o achado
@@ -836,7 +841,8 @@ async function garantirAlarmeLista() {
 function diagnosticoLista(sync) {
   const u = sync.listaUltima;
   if (!u) return [];
-  return [{ rota: 'verys:varredura_lista', forma: `paginas=${u.paginas};pedidos=${u.pedidos};motivo=${u.motivo};completa=${u.completa};modelo=${sync.modeloLista?.padrao ? 'padrao' : sync.modeloLista ? 'aprendido' : 'nenhum'}`,
+  const por = (u.escopos || []).map((e) => `${e.escopo}:${e.achados}/${e.paginas}p/${e.motivo}`).join(',');
+  return [{ rota: 'verys:varredura_lista', forma: `paginas=${u.paginas};pedidos=${u.pedidos};motivo=${u.motivo};completa=${u.completa};enderecos=${Object.keys(sync.modelosLista || {}).length};${por}`.slice(0, 600),
     vezes: sync.listaVezes || 0, status: u.status, ultimaEm: u.em }];
 }
 
