@@ -17,6 +17,30 @@
     }
   }
 
+  // Pedido (v1.11.0): se o service worker não recebeu (estava reiniciando),
+  // tenta de novo em 1, 4 e 15 s. Só a captura mais recente de cada pedido.
+  const ESPERAS_PEDIDO_MS = [1000, 4000, 15000];
+  const ultimaCaptura = new Map(); // id -> número da captura
+  let numeroCaptura = 0;
+  function entregarPedido(payload) {
+    const id = payload.id;
+    const numero = ++numeroCaptura;
+    ultimaCaptura.set(id, numero);
+    const tentar = (n) => {
+      if (ultimaCaptura.get(id) !== numero) return;
+      try {
+        chrome.runtime.sendMessage({ type: 'pedido_observado', payload }).then(
+          () => { if (ultimaCaptura.get(id) === numero) ultimaCaptura.delete(id); },
+          () => { if (n < ESPERAS_PEDIDO_MS.length) setTimeout(() => tentar(n + 1), ESPERAS_PEDIDO_MS[n]); else if (ultimaCaptura.get(id) === numero) ultimaCaptura.delete(id); },
+        );
+      } catch {
+        // Extensão recarregada com a aba aberta: só recarregando a aba.
+        ultimaCaptura.delete(id);
+      }
+    };
+    tentar(0);
+  }
+
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
     if (!event.data || event.data.channel !== CHANNEL) return;
@@ -56,7 +80,7 @@
     if (event.data.tipo === 'buscar_detalhes' || event.data.tipo === 'buscar_lista') return;
 
     if (!event.data.payload) return;
-    repassar({ type: 'pedido_observado', payload: event.data.payload });
+    entregarPedido(event.data.payload);
   });
 
   // v1.8.0: o service worker escolhe quais detalhes consultar (e quando);

@@ -5,6 +5,33 @@ que a própria aba do Menu Integrado já faz (nunca simula clique, nunca
 altera nada na tela) e envia os pedidos capturados para o VERYS Connect,
 para alimentar CRM/RFM/relatórios de recuperação.
 
+## v1.11.0 — confiabilidade (versão consolidada)
+
+Substitui a 1.8.3, 1.8.4, 1.10.x. Instalar nos DOIS computadores: o VERYS escolhe como consultor o computador mais antigo, e versões anteriores à 1.10 não varrem a lista completa.
+
+**Envio**
+- O pedido é guardado antes de ser enviado e só sai da fila quando o VERYS confirma aquela versão dele. Chrome ou computador encerrado no meio do envio não perde pedido.
+- Pedido alterado durante um envio: a versão nova sai em seguida; um reenvio antigo nunca vence o valor novo.
+- Um envio por vez por pedido, até 3 no reenvio da fila. Rede, chave ou limite param a rodada; pedido recusado sozinho espera 5, 10, 20, 40 e no máximo 60 min, sem travar os outros e sem ser descartado.
+- A fila anda assim que o sinal (a cada 2 min) volta a ser aceito. Sem configuração, o pedido fica guardado.
+- Envio sem resposta em 25 s e consulta ao MI sem resposta em 30 s são cancelados.
+
+**Consulta e varredura**
+- Controle de até 2.000 pedidos (era 400: acima disso os mais novos eram descartados).
+- Pedido concluído que muda depois (ex.: cancelado após a entrega) é conferido de novo.
+- Ver o mesmo pedido por telas diferentes não conta como mudança.
+- Erro em uma loja não repete a varredura completa a cada 3 min.
+- Etapas enviadas em ordem (o VERYS usa a última como situação).
+
+**Limites conhecidos**
+- 6 consultas por minuto ao MI, de propósito: 100 pedidos acumulados levam ~17 min, 300 ~50 min, 500 ~84 min, 1.000 ~167 min.
+- Pedido achado só pela varredura e criado há mais de 12 h não é enviado (não entra em caixa fechado): vira alerta em Integrações.
+
+**Atualizar:** trocar os arquivos na MESMA pasta e recarregar o card em chrome://extensions, depois recarregar a aba do MI. Chave, endereço, fila e identidade do computador são mantidos (não remover o card).
+**Reverter:** voltar os arquivos da versão anterior na mesma pasta e recarregar. A fila guardada continua legível pela versão anterior.
+
+**Testes:** `npm test` (Node puro) e `tests/navegador/chromium.cjs` (extensão real em Chromium, com MI e VERYS simulados).
+
 ## v1.10.0 — sincronização da lista completa
 
 A captura não depende mais da tela aberta no Menu Integrado. O computador consultor varre sozinho a lista de pedidos de cada loja e da conta: a cada 3 min as 2 primeiras páginas e a cada 20 min a lista completa (até 40 páginas por lista, parando na primeira página só com pedidos de mais de 24 h, vazia ou repetida). Cada lista é lida de forma independente (v1.10.3). Cada pedido novo ou com situação diferente entra na fila de detalhes, no mesmo limite de 6 consultas por minuto, com pausa automática em 401/403 (sessão), 429 (limite) e 5xx.
